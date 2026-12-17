@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from game import APP_NAME, VERSION, GameError, GameStore
-from locations import LOCATIONS
+from themes import CATEGORIES
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -176,13 +176,19 @@ class GameRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/info":
                 port = self.server.server_address[1]  # type: ignore[attr-defined]
+                store: GameStore = self.server.store  # type: ignore[attr-defined]
                 self._send_json(200, {
                     "ok": True,
                     "app": APP_NAME,
                     "version": VERSION,
                     "port": port,
                     "lan_urls": _lan_urls(port),
-                    "locations": [{"id": loc["id"], "name": loc["name"]} for loc in LOCATIONS],
+                    "themes_total": store.themes_total,
+                    "themes_left": store.themes_left(),
+                    "categories": [
+                        {"id": cid, "name": cname} for cid, cname in CATEGORIES.items()
+                    ],
+                    "themes": store.themes_catalog(),
                 })
                 return
             if path == "/api/state":
@@ -254,7 +260,7 @@ class GameRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/vote-finish":
             state = store.finish_voting(code, player_id, token)
         elif path == "/api/guess":
-            state = store.guess_location(code, player_id, token, data.get("location_id"))
+            state = store.guess_theme(code, player_id, token, data.get("theme_id"))
         elif path == "/api/to-lobby":
             state = store.to_lobby(code, player_id, token)
         elif path == "/api/leave":
@@ -351,6 +357,7 @@ def run_server(host: str = "0.0.0.0", port: int = DEFAULT_PORT,
 
     print(f"«{APP_NAME}» v{VERSION} запущен!", flush=True)
     print(f"  На этом компьютере: {local_url}", flush=True)
+    print(f"  Тем в колоде: {store.themes_total}, осталось неиспользованных: {store.themes_left()}", flush=True)
     if lan_urls:
         for url in lan_urls:
             print(f"  Для друзей в той же Wi-Fi: {url}/", flush=True)

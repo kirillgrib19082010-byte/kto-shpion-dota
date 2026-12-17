@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -16,11 +20,21 @@ from game import (  # noqa: E402
     MIN_PLAYERS,
     NAME_MAX,
     ROUND_CHOICES,
+    SPY_FIRST_SPEAKER_WEIGHT,
+    USED_THEMES_ENV,
     VOTING_SECONDS,
     GameError,
     GameStore,
+    Player,
+    Room,
+    default_used_file,
 )
-from locations import LOCATIONS  # noqa: E402
+from themes import CATEGORIES, THEMES  # noqa: E402
+
+TEST_THEMES = [
+    {"id": f"t{i}", "name": f"Тема {i}", "desc": f"Описание темы {i}.", "category": "test"}
+    for i in range(1, 9)
+]
 
 
 class Clock:
@@ -34,25 +48,41 @@ class Clock:
         self.t += seconds
 
 
-class FixedRng:
-    """Предсказуемый генератор: локация по индексу, шпион по индексу, порядок не меняется."""
+class ScriptedRng:
+    """Управляемый rng: тема по индексу, шпион по индексу, random() для первого спрашивающего."""
 
-    def __init__(self, location_index: int = 0, spy_index: int = -1) -> None:
-        self.location_index = location_index
+    def __init__(self, theme_index: int = 0, spy_index: int = -1, random_value: float = 0.0) -> None:
+        self.theme_index = theme_index
         self.spy_index = spy_index
+        self.random_value = random_value
+        self.random_calls = 0
 
     def choice(self, seq):
-        if isinstance(seq[0], dict):
-            return seq[self.location_index % len(seq)]
+        seq = list(seq)
+        if seq and isinstance(seq[0], dict) and "name" in seq[0]:
+            return seq[self.theme_index % len(seq)]
         return seq[self.spy_index % len(seq)]
 
     def shuffle(self, seq) -> None:
         pass
 
+    def random(self) -> float:
+        self.random_calls += 1
+        return self.random_value
 
-def make_store(seed: int = 1234) -> tuple[GameStore, Clock]:
+
+def make_store(seed: int = 1234, *, themes=None, rng=None, persist: bool = False,
+               used_file=None) -> tuple[GameStore, Clock]:
     clock = Clock()
-    store = GameStore(rng=random.Random(seed), now_func=clock)
+    if rng is None:
+        rng = random.Random(seed)
+    store = GameStore(
+        themes=TEST_THEMES if themes is None else themes,
+        rng=rng,
+        now_func=clock,
+        persist=persist,
+        used_file=used_file,
+    )
     return store, clock
 
 
@@ -64,6 +94,26 @@ def make_room(store: GameStore, count: int = 3, prefix: str = "P") -> tuple[str,
         joined = store.join_room(code, f"{prefix}{i}")
         players.append({"id": joined["player_id"], "token": joined["token"], "name": f"{prefix}{i}", "state": joined["state"]})
     return code, players
+
+
+def finish_round_civilians_win(store: GameStore, code: str, players: list[dict], wrong_theme_id: str | None = None) -> dict:
+    """Все мирные голосуют за шпиона, шпион — за мирного, затем шпион ошибается с темой."""
+    room = store._rooms[code]
+    if room.phase == "lobby":
+        store.start_round(code, players[0]["id"], players[0]["token"])
+    if room.phase == "playing":
+        store.begin_voting(code, players[0]["id"], players[0]["token"])
+    spy = next(p for p in players if p["id"] == room.spy_id)
+    civs = [p for p in players if p["id"] != room.spy_id]
+    for civ in civs:
+        store.cast_vote(code, civ["id"], civ["token"], spy["id"])
+    store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
+    st = store.get_state(code, players[0]["id"], players[0]["token"])
+    if st["phase"] != "spy_guess":
+        raise AssertionError(f"Ожидалась фаза spy_guess, а сейчас {st['phase']}")
+    if wrong_theme_id is None:
+        wrong_theme_id = next(t["id"] for t in store._themes if t["id"] != room.theme["id"])
+    return store.guess_theme(code, spy["id"], spy["token"], wrong_theme_id)
 
 
 class AuthPayloadTests(unittest.TestCase):
@@ -81,6 +131,8 @@ class AuthPayloadTests(unittest.TestCase):
         self.assertEqual(res["state"]["min_players"], MIN_PLAYERS)
         self.assertEqual(res["state"]["settings"]["round_choices"], list(ROUND_CHOICES))
         self.assertEqual(len(res["state"]["players"]), 1)
+        self.assertEqual(res["state"]["themes_total"], len(TEST_THEMES))
+        self.assertEqual(res["state"]["themes_left"], len(TEST_THEMES))
 
     def test_codes_are_unique(self) -> None:
         store, _ = make_store()
@@ -193,11 +245,13 @@ class LobbyTests(unittest.TestCase):
 
 
 class RoundTests(unittest.TestCase):
-    def _started(self, count: int = 4):
-        store, clock = make_store()
+    def _started(self, count: int = 4, rng=None, themes=None):
+        store, clock = make_store(
+            themes=themes or TEST_THEMES,
+            rng=rng or ScriptedRng(spy_index=-1, random_value=0.0),
+        )
         code, players = make_room(store, count)
-        host = players[0]
-        store.start_round(code, host["id"], host["token"])
+        store.start_round(code, players[0]["id"], players[0]["token"])
         return store, clock, code, players
 
     def test_round_setup_and_roles(self) -> None:
@@ -209,54 +263,118 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(set(room.order), {p["id"] for p in players})
         self.assertIn(room.spy_id, room.order)
         self.assertEqual(sum(1 for p in room.players if p.id == room.spy_id), 1)
-        self.assertIn(room.location["id"], {loc["id"] for loc in LOCATIONS})
+        self.assertEqual(room.theme["id"], TEST_THEMES[0]["id"])
+        self.assertEqual(room.spy_id, players[-1]["id"])
+        self.assertIn(room.theme["id"], store.used_theme_ids())
+        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 1)
 
         for p in players:
             st = store.get_state(code, p["id"], p["token"])
             self.assertEqual(st["phase"], "playing")
             self.assertIsNone(st["spy_id"])
-            self.assertIsNone(st["location"])
+            self.assertIsNone(st["spy_name"])
+            self.assertIsNone(st["theme"])
             self.assertEqual(st["votes"], [])
-            self.assertEqual(st["winner"], None)
+            self.assertIsNone(st["winner"])
+            self.assertEqual(st["themes_left"], len(TEST_THEMES) - 1)
             if p["id"] == room.spy_id:
                 self.assertEqual(st["you"]["role"], "spy")
-                self.assertIsNone(st["you"]["location"])
+                self.assertIsNone(st["you"]["theme"])
             else:
                 self.assertEqual(st["you"]["role"], "civilian")
-                self.assertEqual(st["you"]["location"]["id"], room.location["id"])
-                self.assertEqual(st["you"]["location"]["name"], room.location["name"])
-                self.assertTrue(st["you"]["location"]["desc"])
+                self.assertEqual(st["you"]["theme"]["id"], room.theme["id"])
+                self.assertEqual(st["you"]["theme"]["name"], room.theme["name"])
+                self.assertTrue(st["you"]["theme"]["desc"])
             self.assertEqual(st["turn"]["asker_id"], room.order[0])
             self.assertEqual(st["turn"]["asker_name"], room.player(room.order[0]).name)
             self.assertGreater(st["phase_remaining_ms"], 0)
             self.assertLessEqual(st["phase_remaining_ms"], 300_000)
 
-    def test_round_state_does_not_leak_location_name_into_public_fields(self) -> None:
+    def test_round_state_does_not_leak_theme_to_spy_or_public(self) -> None:
         store, clock, code, players = self._started(4)
         room = store._rooms[code]
         spy = next(p for p in players if p["id"] == room.spy_id)
         st = store.get_state(code, spy["id"], spy["token"])
-        self.assertIsNone(st["location"])
+        self.assertIsNone(st["theme"])
         self.assertIsNone(st["spy_id"])
         self.assertIsNone(st["spy_name"])
-        self.assertNotIn(room.location["name"], str(st["players"]))
         self.assertEqual(st["you"]["role"], "spy")
+        self.assertIsNone(st["you"]["theme"])
+        self.assertNotIn(room.theme["name"], str(st["players"]))
+        self.assertNotIn(room.theme["name"], str(st["you"]))
+        self.assertNotIn("location", st)
+        self.assertNotIn("location", st["you"])
+
+    def test_spy_can_be_first_speaker_but_rarer(self) -> None:
+        # 3 игрока: веса [1, 1, 0.75], сумма 2.75; шпион — последний (индекс 2).
+        self.assertAlmostEqual(SPY_FIRST_SPEAKER_WEIGHT, 0.75)
+        store_spy_first, _ = make_store(
+            rng=ScriptedRng(spy_index=-1, random_value=0.8),  # roll = 2.2 > 2.0
+        )
+        code, players = make_room(store_spy_first, 3)
+        store_spy_first.start_round(code, players[0]["id"], players[0]["token"])
+        room = store_spy_first._rooms[code]
+        self.assertEqual(room.order[0], room.spy_id)
+        self.assertEqual(room.order[0], players[-1]["id"])
+
+        # Чуть ниже границы (roll = 1.98 < 2.0) первым становится мирный.
+        store_civ_first, _ = make_store(
+            rng=ScriptedRng(spy_index=-1, random_value=0.72),
+        )
+        code2, players2 = make_room(store_civ_first, 3)
+        store_civ_first.start_round(code2, players2[0]["id"], players2[0]["token"])
+        room2 = store_civ_first._rooms[code2]
+        self.assertNotEqual(room2.order[0], room2.spy_id)
+        self.assertEqual(room2.order[0], players2[1]["id"])
+
+    def test_first_speaker_weight_statistics(self) -> None:
+        store = GameStore(themes=TEST_THEMES, rng=random.Random(2024), persist=False)
+        room = Room(code="TEST")
+        room.players = [
+            Player(id="a", name="A", token="ta"),
+            Player(id="b", name="B", token="tb"),
+            Player(id="c", name="C", token="tc"),
+        ]
+        trials = 20_000
+        counts = {"a": 0, "b": 0, "c": 0}
+        for _ in range(trials):
+            order = store._build_order_locked(room, "c")
+            counts[order[0]] += 1
+        expected = SPY_FIRST_SPEAKER_WEIGHT / (2 + SPY_FIRST_SPEAKER_WEIGHT)
+        self.assertGreater(counts["c"], 0, "шпион должен иметь шанс говорить первым")
+        self.assertLess(counts["c"], counts["a"])
+        self.assertLess(counts["c"], counts["b"])
+        self.assertAlmostEqual(counts["c"] / trials, expected, delta=0.015)
+        self.assertAlmostEqual(counts["a"] / trials, (1 - expected) / 2, delta=0.015)
+        self.assertAlmostEqual(counts["b"] / trials, (1 - expected) / 2, delta=0.015)
 
     def test_turn_rotation_and_permissions(self) -> None:
         store, clock, code, players = self._started(3)
         room = store._rooms[code]
         asker = room.order[0]
-        asker_p = next(p for p in players if p["id"] == asker)
+        self.assertEqual(asker, players[0]["id"])
+        asker_p = players[0]
         other = next(p for p in players if p["id"] != asker and p["id"] != players[0]["id"])
         with self.assertRaises(GameError) as ctx:
             store.advance_turn(code, other["id"], other["token"])
         self.assertEqual(ctx.exception.code, "forbidden")
         st = store.advance_turn(code, asker_p["id"], asker_p["token"])
+        self.assertEqual(st["turn"]["asker_id"], players[1]["id"])
+        st = store.advance_turn(code, players[1]["id"], players[1]["token"])
+        self.assertEqual(st["turn"]["asker_id"], players[2]["id"])
+        st = store.advance_turn(code, players[0]["id"], players[0]["token"])  # хост может передать ход
+        self.assertEqual(st["turn"]["asker_id"], players[0]["id"])
+
+    def test_spy_asker_can_pass_turn(self) -> None:
+        store, clock, code, players = self._started(
+            3, rng=ScriptedRng(spy_index=-1, random_value=0.8),
+        )
+        room = store._rooms[code]
+        spy = players[-1]
+        self.assertEqual(room.order[0], spy["id"])
+        st = store.advance_turn(code, spy["id"], spy["token"])
         self.assertEqual(st["turn"]["asker_id"], room.order[1])
-        st = store.advance_turn(code, players[0]["id"], players[0]["token"])
-        self.assertEqual(st["turn"]["asker_id"], room.order[2])
-        st = store.advance_turn(code, players[0]["id"], players[0]["token"])
-        self.assertEqual(st["turn"]["asker_id"], room.order[0])
+        self.assertTrue(st["you"]["role"] == "spy")
 
     def test_advance_turn_only_while_playing(self) -> None:
         store, clock, code, players = self._started(3)
@@ -272,11 +390,13 @@ class RoundTests(unittest.TestCase):
         clock.advance(1)
         st = store.get_state(code, players[0]["id"], players[0]["token"])
         self.assertEqual(st["phase"], "voting")
-        self.assertEqual(st["turn"], None)
+        self.assertIsNone(st["turn"])
         self.assertLessEqual(st["phase_remaining_ms"], VOTING_SECONDS * 1000)
         self.assertGreater(st["phase_remaining_ms"], (VOTING_SECONDS - 1) * 1000)
-        # во время голосования роли всё ещё скрыты
+        # во время голосования шпион ещё не раскрыт публично
         self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["spy_name"])
+        self.assertIsNone(st["theme"])
         self.assertIn(st["you"]["role"], ("civilian", "spy"))
 
     def test_vote_start_only_host_and_only_playing(self) -> None:
@@ -294,7 +414,7 @@ class RoundTests(unittest.TestCase):
 
 class VotingTests(unittest.TestCase):
     def _voting(self, count: int = 3):
-        store, clock = make_store()
+        store, clock = make_store(rng=ScriptedRng(spy_index=-1, random_value=0.0))
         code, players = make_room(store, count)
         store.start_round(code, players[0]["id"], players[0]["token"])
         store.begin_voting(code, players[0]["id"], players[0]["token"])
@@ -343,28 +463,30 @@ class VotingTests(unittest.TestCase):
         self.assertEqual(st["accused_id"], spy["id"])
         self.assertIsNone(st["spy_id"])
         self.assertIsNone(st["spy_name"])
+        self.assertIsNone(st["theme"])
         self.assertEqual(st["you"]["role"], "spy")
         self.assertLessEqual(st["phase_remaining_ms"], GUESS_SECONDS * 1000)
         self.assertGreater(st["phase_remaining_ms"], (GUESS_SECONDS - 1) * 1000)
 
-        # не-шпион не может угадывать
+        # не-шпион не может угадывать; неизвестная тема / не тот тип — 400
         with self.assertRaises(GameError) as ctx:
-            store.guess_location(code, civs[0]["id"], civs[0]["token"], room.location["id"])
+            store.guess_theme(code, civs[0]["id"], civs[0]["token"], room.theme["id"])
         self.assertEqual(ctx.exception.code, "forbidden")
         with self.assertRaises(GameError) as ctx:
-            store.guess_location(code, spy["id"], spy["token"], "no-such-location")
+            store.guess_theme(code, spy["id"], spy["token"], "no-such-theme")
         self.assertEqual(ctx.exception.code, "bad_request")
         with self.assertRaises(GameError) as ctx:
-            store.guess_location(code, spy["id"], spy["token"], None)
+            store.guess_theme(code, spy["id"], spy["token"], None)
         self.assertEqual(ctx.exception.code, "bad_request")
 
-        st = store.guess_location(code, spy["id"], spy["token"], room.location["id"])
+        st = store.guess_theme(code, spy["id"], spy["token"], room.theme["id"])
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "spy")
         self.assertEqual(st["spy_id"], spy["id"])
         self.assertEqual(st["spy_name"], spy["name"])
-        self.assertEqual(st["location"]["id"], room.location["id"])
-        self.assertEqual(st["spy_guess"], room.location["name"])
+        self.assertEqual(st["theme"]["id"], room.theme["id"])
+        self.assertEqual(st["theme"]["desc"], room.theme["desc"])
+        self.assertEqual(st["spy_guess"], room.theme["name"])
         self.assertIs(st["spy_guess_correct"], True)
         self.assertEqual(st["accused_id"], spy["id"])
         self.assertEqual(len(st["votes"]), 3)
@@ -386,13 +508,14 @@ class VotingTests(unittest.TestCase):
         store.cast_vote(code, civs[0]["id"], civs[0]["token"], spy["id"])
         store.cast_vote(code, civs[1]["id"], civs[1]["token"], spy["id"])
         store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
-        wrong = next(loc for loc in LOCATIONS if loc["id"] != room.location["id"])
-        st = store.guess_location(code, spy["id"], spy["token"], wrong["id"])
+        wrong = next(t for t in TEST_THEMES if t["id"] != room.theme["id"])
+        st = store.guess_theme(code, spy["id"], spy["token"], wrong["id"])
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
         self.assertEqual(st["spy_guess"], wrong["name"])
         self.assertIs(st["spy_guess_correct"], False)
         self.assertIn(wrong["name"], st["result_reason"])
+        self.assertEqual(st["theme"]["id"], room.theme["id"])
         scores = {p["id"]: p["score"] for p in st["players"]}
         self.assertEqual(scores[spy["id"]], 0)
         self.assertEqual(scores[civs[0]["id"]], 1)
@@ -417,7 +540,7 @@ class VotingTests(unittest.TestCase):
         self.assertIsNone(st["spy_guess_correct"])
         self.assertIn("не успел", st["result_reason"])
         with self.assertRaises(GameError) as ctx:
-            store.guess_location(code, spy["id"], spy["token"], room.location["id"])
+            store.guess_theme(code, spy["id"], spy["token"], room.theme["id"])
         self.assertEqual(ctx.exception.code, "conflict")
 
     def test_civilian_accused_spy_wins(self) -> None:
@@ -440,6 +563,9 @@ class VotingTests(unittest.TestCase):
         self.assertEqual(scores[other["id"]], 0)
         self.assertEqual(st["spy_id"], spy["id"])
         self.assertEqual(st["spy_name"], spy["name"])
+        self.assertEqual(st["theme"]["id"], room.theme["id"])
+        self.assertIsNone(st["spy_guess"])
+        self.assertIsNone(st["spy_guess_correct"])
 
     def test_tie_spy_wins(self) -> None:
         store, clock, code, players = self._voting(3)
@@ -496,6 +622,10 @@ class VotingTests(unittest.TestCase):
         st = store.get_state(code, spy["id"], spy["token"])
         self.assertEqual(st["phase"], "spy_guess")
         self.assertEqual(st["accused_id"], spy["id"])
+        clock.advance(GUESS_SECONDS)
+        st = store.get_state(code, spy["id"], spy["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "civilians")
 
     def test_finish_voting_requires_voting_phase(self) -> None:
         store, _ = make_store()
@@ -507,23 +637,20 @@ class VotingTests(unittest.TestCase):
 
 class ResultAndScoresTests(unittest.TestCase):
     def _finish_round(self, store: GameStore, code: str, players: list[dict]) -> None:
-        store.start_round(code, players[0]["id"], players[0]["token"])
-        store.begin_voting(code, players[0]["id"], players[0]["token"])
-        room = store._rooms[code]
-        spy = next(p for p in players if p["id"] == room.spy_id)
-        for p in players:
-            if p["id"] != spy["id"]:
-                store.cast_vote(code, p["id"], p["token"], spy["id"])
-        store.cast_vote(code, spy["id"], spy["token"], players[0]["id"] if spy["id"] != players[0]["id"] else players[1]["id"])
-        wrong = next(loc for loc in LOCATIONS if loc["id"] != room.location["id"])
-        store.guess_location(code, spy["id"], spy["token"], wrong["id"])
+        finish_round_civilians_win(store, code, players)
 
     def test_scores_accumulate_and_next_round(self) -> None:
         clock = Clock()
-        store = GameStore(rng=FixedRng(spy_index=-1), now_func=clock)
+        store = GameStore(
+            themes=TEST_THEMES[:4],
+            rng=ScriptedRng(spy_index=-1, random_value=0.0),
+            now_func=clock,
+            persist=False,
+        )
         code, players = make_room(store, 4)
         host = players[0]
         spy = players[-1]
+        seen_themes: list[str] = []
         for round_no in range(1, 5):
             self._finish_round(store, code, players)
             room = store._rooms[code]
@@ -531,26 +658,31 @@ class ResultAndScoresTests(unittest.TestCase):
             self.assertEqual(room.round_number, round_no)
             self.assertEqual(room.winner, "civilians")
             self.assertEqual(room.spy_id, spy["id"])
-            # мирные получают по +1 каждый раунд, шпион — 0
+            seen_themes.append(room.theme["id"])
             scores = {p.id: p.score for p in room.players}
             self.assertEqual(scores[spy["id"]], 0)
             for p in players[:-1]:
                 self.assertEqual(scores[p["id"]], round_no)
-            # настройки можно менять между раундами, счёт при этом сохраняется
             st = store.update_settings(code, host["id"], host["token"], ROUND_CHOICES[round_no % len(ROUND_CHOICES)])
             self.assertEqual(st["settings"]["round_seconds"], ROUND_CHOICES[round_no % len(ROUND_CHOICES)])
             for p in players:
                 st = store.get_state(code, p["id"], p["token"])
                 self.assertEqual(st["phase"], "result")
                 self.assertEqual(st["you"]["id"], p["id"])
+            if round_no < 4:
+                st = store.start_round(code, host["id"], host["token"])
+                self.assertEqual(st["phase"], "playing")
+                self.assertEqual(st["round_number"], round_no + 1)
+        self.assertEqual(len(set(seen_themes)), 4)
         self.assertEqual(sum(p.score for p in store._rooms[code].players), 3 * 4)
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code, host["id"], host["token"])
+        self.assertEqual(ctx.exception.code, "no_themes")
 
     def test_to_lobby(self) -> None:
         store, _ = make_store(seed=5)
         code, players = make_room(store, 3)
         self._finish_round(store, code, players)
-        scores_before = {p["id"]: p["state"]["you"]["id"] for p in players}
-        del scores_before
         with self.assertRaises(GameError) as ctx:
             store.to_lobby(code, players[1]["id"], players[1]["token"])
         self.assertEqual(ctx.exception.code, "forbidden")
@@ -559,15 +691,19 @@ class ResultAndScoresTests(unittest.TestCase):
         self.assertEqual(st["round_number"], 1)
         self.assertIsNone(st["winner"])
         self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["spy_name"])
+        self.assertIsNone(st["theme"])
+        self.assertIsNone(st["spy_guess"])
+        self.assertIsNone(st["spy_guess_correct"])
         self.assertEqual(st["round_points"], [])
         self.assertEqual(st["votes"], [])
         self.assertEqual(st["notice"], "")
         with self.assertRaises(GameError) as ctx:
             store.to_lobby(code, players[0]["id"], players[0]["token"])
         self.assertEqual(ctx.exception.code, "conflict")
-        # счёт сохранился
+        # счёт сохранился: двое мирных получили по 1
         room = store._rooms[code]
-        self.assertEqual(sum(p.score for p in room.players), 2)  # мирные 2 шт. по 1
+        self.assertEqual(sum(p.score for p in room.players), 2)
 
     def test_to_lobby_only_after_result(self) -> None:
         store, _ = make_store()
@@ -581,6 +717,7 @@ class ResultAndScoresTests(unittest.TestCase):
         store, _ = make_store(seed=9)
         code, players = make_room(store, 3)
         self._finish_round(store, code, players)
+        first_theme = store._rooms[code].theme["id"]
         st = store.start_round(code, players[0]["id"], players[0]["token"])
         self.assertEqual(st["phase"], "playing")
         self.assertEqual(st["round_number"], 2)
@@ -588,9 +725,16 @@ class ResultAndScoresTests(unittest.TestCase):
         self.assertEqual(st["round_points"], [])
         self.assertIsNone(st["winner"])
         self.assertIsNone(st["accused_id"])
+        self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["theme"])
         self.assertEqual(st["voted_count"], 0)
         self.assertIsNone(st["you"]["voted_for"])
-        self.assertIsNotNone(st["notice"] == "")
+        self.assertEqual(st["notice"], "")
+        room = store._rooms[code]
+        self.assertNotEqual(room.theme["id"], first_theme)
+        self.assertIsNone(room.spy_guess)
+        self.assertIsNone(room.spy_guess_correct)
+        self.assertEqual(room.votes, {})
 
 
 class LeaveTests(unittest.TestCase):
@@ -604,11 +748,9 @@ class LeaveTests(unittest.TestCase):
         self.assertTrue(st["you"]["is_host"])
         self.assertEqual(len(st["players"]), 2)
         self.assertEqual(len(st["players"][0]["id"]), 12)
-        # ушедший больше не может пользоваться своей сессией
         with self.assertRaises(GameError) as ctx:
             store.get_state(code, players[0]["id"], players[0]["token"])
         self.assertEqual(ctx.exception.code, "session_lost")
-        # имя освободилось
         joined = store.join_room(code, "P0")
         self.assertEqual(joined["state"]["you"]["name"], "P0")
 
@@ -621,11 +763,13 @@ class LeaveTests(unittest.TestCase):
             store.get_state(host["code"], host["player_id"], host["token"])
         self.assertEqual(ctx.exception.code, "room_not_found")
 
-    def test_leave_mid_game_less_than_min(self) -> None:
-        store, _ = make_store()
+    def test_leave_mid_game_less_than_min_theme_stays_used(self) -> None:
+        store, _ = make_store(rng=ScriptedRng(spy_index=-1, random_value=0.0))
         code, players = make_room(store, 3)
         store.start_round(code, players[0]["id"], players[0]["token"])
         room = store._rooms[code]
+        used_theme = room.theme["id"]
+        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 1)
         leaver = next(p for p in players if p["id"] != room.spy_id)  # уходит мирный
         res = store.leave_room(code, leaver["id"], leaver["token"])
         self.assertEqual(res["closed"], False)
@@ -634,12 +778,15 @@ class LeaveTests(unittest.TestCase):
         self.assertEqual(st["phase"], "lobby")
         self.assertIn("Раунд отменён", st["notice"])
         self.assertIsNone(st["spy_id"])
-        self.assertIsNone(st["location"])
+        self.assertIsNone(st["theme"])
         self.assertEqual(len(st["players"]), 2)
         self.assertEqual([p["score"] for p in st["players"]], [0, 0])
+        # тема уже выпала — обратно в колоду не возвращается
+        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 1)
+        self.assertIn(used_theme, store.used_theme_ids())
 
     def test_spy_leaving_during_playing_gives_civilians_win(self) -> None:
-        store, _ = make_store()
+        store, _ = make_store(rng=ScriptedRng(spy_index=-1, random_value=0.0))
         code, players = make_room(store, 4)
         store.start_round(code, players[0]["id"], players[0]["token"])
         room = store._rooms[code]
@@ -649,18 +796,20 @@ class LeaveTests(unittest.TestCase):
         st = store.get_state(code, civs[0]["id"], civs[0]["token"])
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
-        self.assertIn("Шпион покинул игру", st["result_reason"])
+        self.assertIn("Шпион", st["result_reason"])
+        self.assertIn("покинул игру", st["result_reason"])
+        self.assertIn(spy["name"], st["result_reason"])
         self.assertEqual(st["spy_id"], spy["id"])
         self.assertEqual(st["spy_name"], spy["name"])
         for p in civs:
             st_p = store.get_state(code, p["id"], p["token"])
             self.assertEqual(st_p["phase"], "result")
         room = store._rooms[code]
-        self.assertEqual(room.player(spy["id"]), None)
+        self.assertIsNone(room.player(spy["id"]))
         self.assertEqual(sum(p.score for p in room.players), 3)
 
     def test_spy_leaving_during_guess_gives_civilians_win(self) -> None:
-        store, _ = make_store()
+        store, _ = make_store(rng=ScriptedRng(spy_index=-1, random_value=0.0))
         code, players = make_room(store, 3)
         store.start_round(code, players[0]["id"], players[0]["token"])
         store.begin_voting(code, players[0]["id"], players[0]["token"])
@@ -675,15 +824,21 @@ class LeaveTests(unittest.TestCase):
         st = store.get_state(code, civs[0]["id"], civs[0]["token"])
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
+        self.assertIn("покинул игру", st["result_reason"])
 
     def test_leave_during_voting_can_complete_votes(self) -> None:
-        store = GameStore(rng=FixedRng(spy_index=-1))
+        store = GameStore(
+            themes=TEST_THEMES,
+            rng=ScriptedRng(spy_index=-1, random_value=0.0),
+            persist=False,
+        )
         code, players = make_room(store, 4)
         store.start_round(code, players[0]["id"], players[0]["token"])
         store.begin_voting(code, players[0]["id"], players[0]["token"])
         room = store._rooms[code]
         spy = players[-1]
         civs = players[:-1]
+        self.assertEqual(room.spy_id, spy["id"])
         # civs[0] (хост) не голосует и уходит; остальные уже проголосовали
         store.cast_vote(code, civs[1]["id"], civs[1]["token"], spy["id"])
         store.cast_vote(code, civs[2]["id"], civs[2]["token"], spy["id"])
@@ -695,12 +850,11 @@ class LeaveTests(unittest.TestCase):
         self.assertEqual(st["accused_id"], spy["id"])
         self.assertEqual(st["host_id"], civs[1]["id"])
         self.assertTrue(st["you"]["is_host"])
-        # голос ушедшего и голоса за него удалены (в фазе угадывания голоса скрыты)
+        # в фазе угадывания голоса скрыты
         self.assertEqual(st["votes"], [])
         self.assertEqual(st["voted_ids"], [])
-        # два мирных всё ещё числятся в комнате, шпион — тоже
         self.assertEqual(len(st["players"]), 3)
-        self.assertEqual(st["turn"], None)
+        self.assertIsNone(st["turn"])
         room = store._rooms[code]
         self.assertEqual(set(room.votes.keys()), {civs[1]["id"], civs[2]["id"], spy["id"]})
         st_spy = store.get_state(code, spy["id"], spy["token"])
@@ -708,7 +862,11 @@ class LeaveTests(unittest.TestCase):
         self.assertEqual(st_spy["you"]["role"], "spy")
 
     def test_asker_leave_updates_turn(self) -> None:
-        store = GameStore(rng=FixedRng(spy_index=-1))
+        store = GameStore(
+            themes=TEST_THEMES,
+            rng=ScriptedRng(spy_index=-1, random_value=0.0),
+            persist=False,
+        )
         code, players = make_room(store, 4)
         store.start_round(code, players[0]["id"], players[0]["token"])
         room = store._rooms[code]
@@ -726,81 +884,217 @@ class LeaveTests(unittest.TestCase):
         self.assertEqual(st["turn"]["asker_id"], players[2]["id"])
 
     def test_leave_spectator_not_participant(self) -> None:
-        store, _ = make_store()
+        store, _ = make_store(rng=ScriptedRng(spy_index=-1, random_value=0.0))
         code, players = make_room(store, 3)
         store.start_round(code, players[0]["id"], players[0]["token"])
-        store.begin_voting(code, players[0]["id"], players[0]["token"])
-        room = store._rooms[code]
-        spy = next(p for p in players if p["id"] == room.spy_id)
-        civs = [p for p in players if p["id"] != room.spy_id]
-        store.cast_vote(code, civs[0]["id"], civs[0]["token"], spy["id"])
-        store.cast_vote(code, civs[1]["id"], civs[1]["token"], spy["id"])
-        store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
-        wrong = next(loc for loc in LOCATIONS if loc["id"] != room.location["id"])
-        store.guess_location(code, spy["id"], spy["token"], wrong["id"])
-        # в результате можно войти новому игроку и он не получит роль
+        finish_round_civilians_win(store, code, players)
         late = store.join_room(code, "Late")
         st = late["state"]
         self.assertEqual(st["phase"], "result")
         self.assertIsNone(st["you"]["role"])
+        self.assertIsNone(st["you"]["theme"])
         self.assertIsNotNone(st["spy_id"])
         self.assertEqual(st["winner"], "civilians")
+        self.assertEqual(st["theme"]["id"], store._rooms[code].theme["id"])
         store.leave_room(code, late["player_id"], late["token"])
         room = store._rooms[code]
         self.assertEqual(room.phase, "result")
         self.assertEqual(len(room.players), 3)
 
 
-class MiscTests(unittest.TestCase):
-    def test_round_choices(self) -> None:
-        self.assertEqual(ROUND_CHOICES, (180, 300, 480))
-        self.assertEqual(len(LOCATIONS), len({loc["id"] for loc in LOCATIONS}))
-        self.assertTrue(all(loc["name"] and loc["desc"] for loc in LOCATIONS))
+class DeckAndPersistenceTests(unittest.TestCase):
+    def test_themes_deck_integrity(self) -> None:
+        self.assertGreaterEqual(len(THEMES), 100)
+        ids = [t["id"] for t in THEMES]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(set(CATEGORIES), {"heroes", "items", "situations", "places"})
+        for t in THEMES:
+            self.assertEqual(set(t), {"id", "name", "category", "desc"})
+            self.assertIn(t["category"], CATEGORIES)
+            self.assertTrue(t["name"].strip())
+            self.assertTrue(t["desc"].strip())
+        for cid in CATEGORIES:
+            self.assertTrue(any(t["category"] == cid for t in THEMES), cid)
+        store = GameStore(persist=False)
+        self.assertEqual(store.themes_total, len(THEMES))
+        self.assertEqual(store.themes_left(), len(THEMES))
+        self.assertEqual(len(store.themes_catalog()), len(THEMES))
+        for item in store.themes_catalog():
+            self.assertEqual(set(item), {"id", "name", "category", "category_name"})
 
-    def test_idle_cleanup(self) -> None:
-        clock = Clock()
-        store = GameStore(rng=random.Random(1), now_func=clock)
-        old = store.create_room("Old")
-        clock.advance(6 * 3600 + 1)
-        fresh = store.create_room("Fresh")
-        self.assertNotIn(old["code"], store._rooms)
-        self.assertIn(fresh["code"], store._rooms)
-        # старая комната уже недоступна
-        with self.assertRaises(GameError) as ctx:
-            store.get_state(old["code"], old["player_id"], old["token"])
-        self.assertEqual(ctx.exception.code, "room_not_found")
-
-    def test_empty_locations_rejected(self) -> None:
+    def test_empty_and_duplicate_themes_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            GameStore(locations=[])
+            GameStore(themes=[], persist=False)
+        dup = [dict(TEST_THEMES[0]), dict(TEST_THEMES[0])]
+        with self.assertRaises(ValueError):
+            GameStore(themes=dup, persist=False)
 
-    def test_custom_locations_and_deterministic_choice(self) -> None:
-        locs = [{"id": "a", "name": "Альфа", "desc": "Раз"}, {"id": "b", "name": "Бета", "desc": "Два"}]
-        store = GameStore(locations=locs, rng=FixedRng(location_index=1, spy_index=-1))
+    def test_theme_never_repeats_in_same_room_and_then_runs_out(self) -> None:
+        themes = TEST_THEMES[:3]
+        store = GameStore(
+            themes=themes,
+            rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0),
+            persist=False,
+        )
+        code, players = make_room(store, 3)
+        used: list[str] = []
+        for _ in range(3):
+            st = store.start_round(code, players[0]["id"], players[0]["token"])
+            self.assertEqual(st["phase"], "playing")
+            self.assertNotIn(st["phase"], ("result",))
+            theme_id = store._rooms[code].theme["id"]
+            self.assertNotIn(theme_id, used)
+            used.append(theme_id)
+            finish_round_civilians_win(store, code, players)
+        self.assertEqual(set(used), {t["id"] for t in themes})
+        self.assertEqual(store.themes_left(), 0)
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(ctx.exception.code, "no_themes")
+        self.assertEqual(ctx.exception.status, 409)
+        # после отказа состояние осталось result
+        self.assertEqual(store._rooms[code].phase, "result")
+
+    def test_theme_never_repeats_across_rooms(self) -> None:
+        store = GameStore(
+            themes=TEST_THEMES,
+            rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0),
+            persist=False,
+        )
+        code_a, players_a = make_room(store, 3, "A")
+        code_b, players_b = make_room(store, 3, "B")
+        store.start_round(code_a, players_a[0]["id"], players_a[0]["token"])
+        first_theme = store._rooms[code_a].theme["id"]
+        store.start_round(code_b, players_b[0]["id"], players_b[0]["token"])
+        second_theme = store._rooms[code_b].theme["id"]
+        self.assertNotEqual(first_theme, second_theme)
+        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 2)
+
+    def test_used_themes_persist_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            used_file = Path(tmp) / "data" / "used_themes.json"
+            store1 = GameStore(
+                themes=TEST_THEMES,
+                rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0),
+                used_file=used_file,
+                persist=True,
+            )
+            code1, players1 = make_room(store1, 3, "A")
+            store1.start_round(code1, players1[0]["id"], players1[0]["token"])
+            self.assertEqual(store1._rooms[code1].theme["id"], "t1")
+            self.assertTrue(used_file.exists())
+            saved = json.loads(used_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["used_theme_ids"], ["t1"])
+
+            # «Перезапуск сервера»: новый GameStore читает тот же файл
+            store2 = GameStore(
+                themes=TEST_THEMES,
+                rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0),
+                used_file=used_file,
+                persist=True,
+            )
+            self.assertEqual(store2.used_theme_ids(), ["t1"])
+            self.assertEqual(store2.themes_left(), len(TEST_THEMES) - 1)
+            code2, players2 = make_room(store2, 3, "B")
+            store2.start_round(code2, players2[0]["id"], players2[0]["token"])
+            self.assertEqual(store2._rooms[code2].theme["id"], "t2")
+            saved = json.loads(used_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["used_theme_ids"], ["t1", "t2"])
+
+            # и в первой (старой) комнате из первого запуска тема тоже не повторится
+            code3, players3 = make_room(store1, 3, "C")
+            store1.start_round(code3, players3[0]["id"], players3[0]["token"])
+            self.assertEqual(store1._rooms[code3].theme["id"], "t2")
+
+    def test_used_file_ignores_unknown_ids_and_corruption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            used_file = Path(tmp) / "used.json"
+            used_file.write_text('{"used_theme_ids": ["pudge", "unknown-theme", 42]}', encoding="utf-8")
+            store = GameStore(rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0), used_file=used_file)
+            self.assertEqual(store.used_theme_ids(), ["pudge"])
+            self.assertEqual(store.themes_left(), len(THEMES) - 1)
+            code, players = make_room(store, 3)
+            store.start_round(code, players[0]["id"], players[0]["token"])
+            self.assertNotEqual(store._rooms[code].theme["id"], "pudge")
+            saved = json.loads(used_file.read_text(encoding="utf-8"))
+            self.assertIn("pudge", saved["used_theme_ids"])
+            self.assertEqual(len(saved["used_theme_ids"]), 2)
+
+            used_file.write_text("{broken json", encoding="utf-8")
+            store2 = GameStore(used_file=used_file)
+            self.assertEqual(store2.used_theme_ids(), [])
+            self.assertEqual(store2.themes_left(), len(THEMES))
+
+    def test_env_used_file_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "custom-used.json"
+            with mock.patch.dict(os.environ, {USED_THEMES_ENV: str(path)}):
+                self.assertEqual(default_used_file(), path)
+                store = GameStore(rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0))
+                code, players = make_room(store, 3)
+                store.start_round(code, players[0]["id"], players[0]["token"])
+                self.assertTrue(path.exists())
+            with mock.patch.dict(os.environ, {USED_THEMES_ENV: ""}):
+                self.assertNotEqual(default_used_file(), path)
+
+    def test_custom_themes_and_deterministic_choice(self) -> None:
+        custom = [
+            {"id": "a", "name": "Альфа", "desc": "Раз", "category": "places"},
+            {"id": "b", "name": "Бета", "desc": "Два", "category": "places"},
+        ]
+        store = GameStore(
+            themes=custom,
+            rng=ScriptedRng(theme_index=1, spy_index=-1, random_value=0.0),
+            persist=False,
+        )
         code, players = make_room(store, 3)
         store.start_round(code, players[0]["id"], players[0]["token"])
         room = store._rooms[code]
-        self.assertEqual(room.spy_id, players[-1]["id"])
-        self.assertEqual(room.location["id"], "b")
         spy = players[-1]
         civs = players[:-1]
+        self.assertEqual(room.spy_id, spy["id"])
+        self.assertEqual(room.theme["id"], "b")
         st_spy = store.get_state(code, spy["id"], spy["token"])
         self.assertEqual(st_spy["you"]["role"], "spy")
-        self.assertIsNone(st_spy["you"]["location"])
+        self.assertIsNone(st_spy["you"]["theme"])
         for p in civs:
             st_civ = store.get_state(code, p["id"], p["token"])
             self.assertEqual(st_civ["you"]["role"], "civilian")
-            self.assertEqual(st_civ["you"]["location"], {"id": "b", "name": "Бета", "desc": "Два"})
+            self.assertEqual(st_civ["you"]["theme"], {"id": "b", "name": "Бета", "desc": "Два", "category": "places"})
         # шпион угадывает по id из переданного списка
         store.begin_voting(code, players[0]["id"], players[0]["token"])
         for p in civs:
             store.cast_vote(code, p["id"], p["token"], spy["id"])
         store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
-        st = store.guess_location(code, spy["id"], spy["token"], "a")
+        st = store.guess_theme(code, spy["id"], spy["token"], "a")
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
         self.assertEqual(st["spy_guess"], "Альфа")
         self.assertIs(st["spy_guess_correct"], False)
+        st = store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "playing")
+        self.assertEqual(store._rooms[code].theme["id"], "a")
+        finish_round_civilians_win(store, code, players)
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(ctx.exception.code, "no_themes")
+
+
+class MiscTests(unittest.TestCase):
+    def test_round_choices(self) -> None:
+        self.assertEqual(ROUND_CHOICES, (180, 300, 480))
+
+    def test_idle_cleanup(self) -> None:
+        clock = Clock()
+        store = GameStore(rng=random.Random(1), now_func=clock, persist=False)
+        old = store.create_room("Old")
+        clock.advance(6 * 3600 + 1)
+        fresh = store.create_room("Fresh")
+        self.assertNotIn(old["code"], store._rooms)
+        self.assertIn(fresh["code"], store._rooms)
+        with self.assertRaises(GameError) as ctx:
+            store.get_state(old["code"], old["player_id"], old["token"])
+        self.assertEqual(ctx.exception.code, "room_not_found")
 
 
 if __name__ == "__main__":

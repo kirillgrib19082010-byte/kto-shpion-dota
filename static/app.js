@@ -1,5 +1,5 @@
 /* Кто шпион? Dota 2 edition — клиент без зависимостей.
-   Всё приходит с локального сервера по JSON API, имена игроков и локации
+   Всё приходит с локального сервера по JSON API, имена игроков и темы
    экранируются перед вставкой в HTML. */
 
 (function () {
@@ -369,25 +369,45 @@
 
   function rulesHtml() {
     return '' +
-      '<p><b>Один шпион против всех.</b> Все игроки получают одну локацию из Dota 2 — кроме одного. Шпион не знает, где он находится, и должен вычислить это по вашим ответам.</p>' +
+      '<p><b>Один шпион против всех.</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам.</p>' +
       '<ol>' +
-      '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
+      '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
       '<li><b>Голосование.</b> Когда время вышло или хост нажал кнопку, все голосуют, кто шпион. Можно голосовать только за других.</li>' +
-      '<li><b>Шпиона поймали.</b> Если больше всех голосов получил шпион, у него есть 60 секунд, чтобы угадать локацию. Угадал — победа шпиона, ошибся или не успел — победа мирных.</li>' +
-      '<li><b>Шпион ушёл.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
+      '<li><b>Шпиона поймали.</b> Если больше всех голосов получил шпион, у него есть 60 секунд, чтобы угадать тему из колоды. Угадал — победа шпиона, ошибся или не успел — победа мирных.</li>' +
+      '<li><b>Шпион ушёл от ответа.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
       '</ol>' +
       '<p><b>Очки.</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
-      '<p><b>Совет.</b> Не называй локацию прямо — иначе шпион сразу всё поймёт. Лучше спроси что-то, что поймёт только тот, кто там был.</p>';
+      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде 124 темы: герои, предметы, ситуации и места Dota 2.</p>' +
+      '<p><b>Совет.</b> Не называй тему прямо — иначе шпион сразу всё поймёт. Лучше спроси что-то, что поймёт только тот, кто знает тему.</p>';
   }
 
-  function locationsHtml() {
-    var locs = (state.info && state.info.locations) || [];
-    var html = '<p class="loc-modal-note">Все возможные локации. Мирные видят название и описание своей, а шпион — только этот список, по нему он и угадывает.</p><div class="loc-list-modal">';
-    locs.forEach(function (loc) {
-      html += '<div class="loc-modal-item">' + esc(loc.name) + '</div>';
+  function themesHtml() {
+    var info = state.info || {};
+    var themes = info.themes || [];
+    var cats = info.categories || [];
+    var left = info.themes_left != null ? info.themes_left : themes.length;
+    var total = info.themes_total != null ? info.themes_total : themes.length;
+    var html = '<p class="loc-modal-note">В колоде ' + esc(total) + ' тем, осталось неиспользованных: <b>' + esc(left) + '</b>. Каждая тема выпадает не больше одного раза: потом её не будет ни в этой комнате, ни в новой. Шпион не знает тему, но может попробовать угадать её из этого списка.</p>';
+    cats.forEach(function (cat) {
+      var items = themes.filter(function (t) { return t.category === cat.id; });
+      if (!items.length) return;
+      html += '<div class="theme-cat-title">' + esc(cat.name) + ' <span class="count">' + esc(items.length) + '</span></div>';
+      html += '<div class="loc-list-modal">';
+      items.forEach(function (t) {
+        html += '<div class="loc-modal-item">' + esc(t.name) + '</div>';
+      });
+      html += '</div>';
     });
-    html += '</div>';
     return html;
+  }
+
+  function openThemesModal() {
+    api('GET', '/api/info').then(function (info) {
+      state.info = info;
+      openModal('Темы Dota 2', themesHtml());
+    }, function () {
+      openModal('Темы Dota 2', themesHtml());
+    });
   }
 
   function handleAction(action, data, formEl) {
@@ -399,8 +419,8 @@
       case 'open-rules':
         openModal('Правила игры', rulesHtml());
         break;
-      case 'open-locations':
-        openModal('Локации Dota 2', locationsHtml());
+      case 'open-themes':
+        openThemesModal();
         break;
       case 'create': {
         var nameInput = $('home-name');
@@ -455,17 +475,15 @@
       case 'vote-finish':
         postAction('/api/vote-finish', null);
         break;
-      case 'guess-pick':
-        state.pendingGuess = { id: data.id, name: data.name || '' };
-        updateGuessSelection();
-        break;
       case 'guess-reset':
         state.pendingGuess = null;
-        updateGuessSelection();
+        var guessSelect = $('guess-select');
+        if (guessSelect) guessSelect.value = '';
+        updateGuessConfirm();
         break;
       case 'guess-confirm':
         if (state.pendingGuess) {
-          postAction('/api/guess', { location_id: state.pendingGuess.id });
+          postAction('/api/guess', { theme_id: state.pendingGuess.id });
         }
         break;
       case 'to-lobby':
@@ -520,10 +538,10 @@
   function miniRoleHtml(room) {
     var you = room.you;
     if (you.role === 'spy') {
-      return '<div class="mini-role spy"><span>Ты <b>шпион</b>.</span><span>Локацию ты не знаешь — вычисляй её по ответам.</span></div>';
+      return '<div class="mini-role spy"><span>Ты <b>шпион</b>.</span><span>Темы ты не знаешь — вычисляй её по ответам.</span></div>';
     }
-    var loc = you.location || { name: '—' };
-    return '<div class="mini-role civilian"><span>Ты <b>мирный</b>.</span><span>Твоя локация: <b>' + esc(loc.name) + '</b>.</span></div>';
+    var theme = you.theme || { name: '—' };
+    return '<div class="mini-role civilian"><span>Ты <b>мирный</b>.</span><span>Твоя тема: <b>' + esc(theme.name) + '</b>.</span></div>';
   }
 
   // ------------------------------------------------------------------ //
@@ -533,13 +551,19 @@
   function renderHome(prefillCode, prefillName) {
     prefillCode = String(prefillCode || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
     prefillName = prefillName || '';
-    var locCount = (state.info && state.info.locations) ? state.info.locations.length : 27;
+    var info = state.info || {};
+    var themeTotal = info.themes_total != null ? info.themes_total : 124;
+    var themesLeft = info.themes_left != null ? info.themes_left : themeTotal;
     var html = '';
     html += '<section class="hero">';
-    html += '<span class="hero-eyebrow eyebrow">Локальная вечеринка · без интернета</span>';
+    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК</span>';
     html += '<h1 class="hero-title">Кто шпион? <span class="text-radiant">Dota 2</span> <span class="text-dire">edition</span></h1>';
-    html += '<p class="hero-lead">Один телефон — один игрок. Все получают локацию из Dota 2, но один из вас — шпион. Обсуждайте, задавайте вопросы и вычислите его, пока он не угадал, где вы.</p>';
+    html += '<p class="hero-lead">Все мирные получают одну тему из Dota 2, а один из вас — шпион, который не знает тему и пытается её вычислить. Обсуждайте, задавайте вопросы и поймайте шпиона, пока он не угадал, о чём речь.</p>';
     html += '</section>';
+
+    if (themesLeft <= 0) {
+      html += '<div class="notice home-notice">Все ' + esc(themeTotal) + ' тем из колоды уже сыграны. Добавьте новые темы в колоду, чтобы продолжить игру.</div>';
+    }
 
     html += '<div class="home-grid">';
     html += '<form class="card home-card" data-action="create" novalidate autocomplete="off">';
@@ -547,7 +571,7 @@
     html += '<div class="field"><label for="home-name">Твоё имя</label><input class="input" id="home-name" name="name" maxlength="18" placeholder="Например, Invoker" value="' + esc(prefillName) + '" autocomplete="off" autocapitalize="words"></div>';
     html += '<button type="submit" class="btn primary big wide">Создать комнату</button>';
     html += '<p class="hint error" id="create-err"></p>';
-    html += '<p class="hint">Ты станешь хостом: сможешь менять длительность раунда, начинать голосование и запускать следующий раунд. ' + esc(locCount) + ' локаций из Dota 2 уже внутри.</p>';
+    html += '<p class="hint">Ты станешь хостом: сможешь менять длительность раунда, начинать голосование и запускать следующий раунд. В колоде ' + esc(themeTotal) + ' тем Dota 2, осталось ' + esc(themesLeft) + '.</p>';
     html += '</form>';
 
     html += '<form class="card home-card" data-action="join" novalidate autocomplete="off">';
@@ -556,14 +580,14 @@
     html += '<div class="field"><label for="join-name">Твоё имя</label><input class="input" id="join-name" name="name" maxlength="18" placeholder="Например, Pudge" value="' + esc(prefillName) + '" autocomplete="off" autocapitalize="words"></div>';
     html += '<button type="submit" class="btn secondary big wide">Войти в комнату</button>';
     html += '<p class="hint error" id="join-err"></p>';
-    html += '<p class="hint">Код и ссылку показывает хост. Телефон и компьютер должны быть в одной Wi-Fi сети.</p>';
+    html += '<p class="hint">Код и ссылку показывает хост. Открывай игру на телефоне или компьютере — по общей ссылке или в одной Wi-Fi сети.</p>';
     html += '</form>';
     html += '</div>';
 
     html += '<div class="home-steps">';
     html += '<div class="step-card"><span class="step-num">1</span><div><b>Создай комнату</b><p>Хост открывает игру на компьютере и получает код из 4 букв.</p></div></div>';
-    html += '<div class="step-card"><span class="step-num">2</span><div><b>Позови друзей</b><p>Друзья открывают ссылку или вводят код на телефонах в той же Wi-Fi.</p></div></div>';
-    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. Раунды по 3–8 минут, очки копятся: шпион +2, мирные +1.</p></div></div>';
+    html += '<div class="step-card"><span class="step-num">2</span><div><b>Позови друзей</b><p>Друзья открывают ссылку или вводят код на телефонах — в той же Wi-Fi сети или по общей ссылке.</p></div></div>';
+    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. Раунды по 3–8 минут, очки: шпион +2, мирные +1. Темы не повторяются.</p></div></div>';
     html += '</div>';
 
     appEl.innerHTML = html;
@@ -586,11 +610,14 @@
     var joinUrl = shareUrl();
     var hasLan = !!(state.info && state.info.lan_urls && state.info.lan_urls.length);
     var onLocalhost = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+    var themesLeft = room.themes_left != null ? room.themes_left : 0;
+    var themesTotal = room.themes_total || 0;
+    var noThemes = themesLeft <= 0;
     var lanHint;
     if (!hasLan && onLocalhost) {
       lanHint = 'Не вижу Wi-Fi сети на этом компьютере. Подключи его к Wi-Fi, чтобы друзья могли зайти с телефонов, или открой игру с телефонов по адресу компьютера.';
     } else {
-      lanHint = 'Открой эту ссылку на телефоне в той же Wi-Fi сети — или продиктуй код комнаты.';
+      lanHint = 'Открой эту ссылку на телефоне или компьютере — или продиктуй код комнаты.';
     }
 
     var html = '';
@@ -602,6 +629,9 @@
     html += '</section>';
 
     if (room.notice) html += '<div class="notice">' + esc(room.notice) + '</div>';
+    if (noThemes) {
+      html += '<div class="notice">Темы закончились: все ' + esc(themesTotal) + ' тем из колоды уже сыграны. Добавьте новые темы в колоду, чтобы продолжить.</div>';
+    }
 
     html += '<div class="room-grid">';
 
@@ -627,19 +657,24 @@
     html += '</div>';
 
     if (isHost) {
-      var canStart = room.players.length >= room.min_players;
+      var enoughPlayers = room.players.length >= room.min_players;
+      var canStart = enoughPlayers && !noThemes;
       html += '<button type="button" class="btn primary big wide" data-action="start"' + (canStart ? '' : ' disabled') + '>Начать раунд</button>';
-      if (!canStart) {
+      if (!enoughPlayers) {
         html += '<p class="hint">Кнопка станет активной, когда наберётся ' + esc(room.min_players) + ' игрока.</p>';
+      } else if (noThemes) {
+        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы.</p>';
       }
     } else {
-      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ждём, пока хост начнёт раунд. Пока можно повторить правила и запомнить локации.</span></div>';
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ждём, пока хост начнёт раунд. Пока можно повторить правила и посмотреть темы.</span></div>';
     }
 
+    html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось: <b>' + esc(themesLeft) + '</b>. Использованные темы не возвращаются.</p>';
+
     html += '<div class="mini-rules">';
-    html += '<div><b>1.</b> Все знают локацию, кроме одного шпиона.</div>';
-    html += '<div><b>2.</b> Задавайте вопросы по кругу и вычисляйте шпиона.</div>';
-    html += '<div><b>3.</b> Поймали шпиона — у него есть шанс угадать локацию.</div>';
+    html += '<div><b>1.</b> Все мирные видят одну тему, а шпион — нет. Он знает только, что он шпион.</div>';
+    html += '<div><b>2.</b> Задавайте вопросы по кругу. Первый спрашивающий выбирается случайно — шпион тоже может им стать, но чуть реже.</div>';
+    html += '<div><b>3.</b> Поймали шпиона — у него есть шанс угадать тему. Не поймали — побеждает он.</div>';
     html += '</div>';
     html += '<div><button type="button" class="btn ghost small danger-text" data-action="leave">Выйти из комнаты</button></div>';
     html += '</section>';
@@ -659,16 +694,16 @@
         '<span class="role-ribbon">Шпион</span>' +
         '<div class="role-label">Твоя роль</div>' +
         '<div class="role-spy-title">Ты шпион! Тебя окружают мирные.</div>' +
-        '<p class="role-desc">Ты не знаешь локацию. Слушай чужие ответы, задавай каверзные вопросы и вычисли место. Если тебя раскусят — у тебя будет 60 секунд, чтобы назвать локацию.</p>' +
+        '<p class="role-desc">Ты не знаешь тему. Слушай чужие ответы, задавай каверзные вопросы и вычисли, о чём речь. Если тебя раскусят — у тебя будет 60 секунд, чтобы назвать тему.</p>' +
         '<div class="role-warn">Не свети экран: остальные не должны увидеть, что ты шпион.</div>' +
         '</section>';
     }
-    var loc = you.location || { name: '—', desc: '' };
+    var theme = you.theme || { name: '—', desc: '' };
     return '<section class="role-card civilian">' +
       '<span class="role-ribbon">Мирный житель</span>' +
-      '<div class="role-label">Твоя локация</div>' +
-      '<div class="role-location">' + esc(loc.name) + '</div>' +
-      '<p class="role-desc">' + esc(loc.desc) + '</p>' +
+      '<div class="role-label">Твоя тема</div>' +
+      '<div class="role-location">' + esc(theme.name) + '</div>' +
+      '<p class="role-desc">' + esc(theme.desc) + '</p>' +
       '<div class="role-warn">Никому не показывай экран — шпион рядом.</div>' +
       '</section>';
   }
@@ -705,7 +740,7 @@
       html += '<p class="hint game-note">Ход передаёт тот, кто спрашивает, или хост.</p>';
     }
     html += '</section>';
-    html += '<section class="card tip-card"><b>Как задавать вопросы</b><p>Спрашивай про локацию так, чтобы мирные поняли, а шпион — нет. Например: «Что тут делают ночью?» или «Сколько это стоит?». Слишком очевидный вопрос выдаст локацию шпиону.</p></section>';
+    html += '<section class="card tip-card"><b>Как задавать вопросы</b><p>Спрашивай про тему так, чтобы мирные поняли, а шпион — нет. Например: «С чем это едят?», «Сколько это стоит?» или «Что будет, если нажать не туда?». Слишком очевидный вопрос выдаст тему шпиону.</p></section>';
     html += '</div>';
     html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + room.players.length + '</span></h2></div>' +
       playersListHtml(room, { highlightAsker: true }) +
@@ -759,7 +794,7 @@
       html += '<p class="hint game-note">Если нажать «Завершить», итог подведут по уже отданным голосам.</p>';
     }
     html += '</section>';
-    html += '<section class="card tip-card"><b>Помни</b><p>При равенстве голосов или если обвинят не того — побеждает шпион. Голосуй за самого подозрительного! Если все проголосуют, итог подведётся сразу.</p></section>';
+    html += '<section class="card tip-card"><b>Помни</b><p>При равенстве голосов или если обвинят не того — побеждает шпион. Голосуй за самого подозрительного! Если все проголосуют, итог подведётся сразу. Поймаете шпиона — у него будет шанс угадать тему.</p></section>';
     html += '</div>';
     html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(total) + '</span></h2></div>' +
       playersListHtml(room, { showVoted: true }) +
@@ -769,13 +804,21 @@
   }
 
   // ------------------------------------------------------------------ //
-  //  Шпион угадывает локацию                                            //
+  //  Шпион угадывает тему                                               //
   // ------------------------------------------------------------------ //
+
+  function themeById(id) {
+    var themes = (state.info && state.info.themes) || [];
+    for (var i = 0; i < themes.length; i++) {
+      if (themes[i].id === id) return themes[i];
+    }
+    return null;
+  }
 
   function guessConfirmHtml() {
     var g = state.pendingGuess;
     if (!g) {
-      return '<p class="hint game-note">Выбери локацию из списка, чтобы подтвердить догадку.</p>';
+      return '<p class="hint game-note">Выбери тему из списка, чтобы подтвердить догадку.</p>';
     }
     return '<div class="guess-confirm"><span>Твоя ставка: <b>' + esc(g.name) + '</b></span>' +
       '<span class="guess-confirm-actions">' +
@@ -784,14 +827,24 @@
       '</span></div>';
   }
 
-  function updateGuessSelection() {
-    if (!state.room) return;
-    var btns = appEl.querySelectorAll('[data-action="guess-pick"]');
-    for (var i = 0; i < btns.length; i++) {
-      var id = btns[i].getAttribute('data-id');
-      if (state.pendingGuess && state.pendingGuess.id === id) btns[i].classList.add('selected');
-      else btns[i].classList.remove('selected');
-    }
+  function guessOptionsHtml() {
+    var themes = (state.info && state.info.themes) || [];
+    var cats = (state.info && state.info.categories) || [];
+    var selected = state.pendingGuess ? state.pendingGuess.id : '';
+    var html = '<option value="">— Выбери тему —</option>';
+    cats.forEach(function (cat) {
+      var items = themes.filter(function (t) { return t.category === cat.id; });
+      if (!items.length) return;
+      html += '<optgroup label="' + esc(cat.name) + '">';
+      items.forEach(function (t) {
+        html += '<option value="' + esc(t.id) + '"' + (t.id === selected ? ' selected' : '') + '>' + esc(t.name) + '</option>';
+      });
+      html += '</optgroup>';
+    });
+    return html;
+  }
+
+  function updateGuessConfirm() {
     var slot = $('guess-confirm-slot');
     if (slot) slot.innerHTML = guessConfirmHtml();
   }
@@ -804,27 +857,23 @@
     if (isSpy) {
       html += '<section class="card guess-card">';
       html += '<div class="eyebrow danger">Тебя раскусили!</div>';
-      html += '<h2>Назови локацию</h2>';
-      html += '<p class="hint">У тебя есть 60 секунд. Угадаешь — победишь и получишь 2 очка. Ошибёшься — победят мирные.</p>';
+      html += '<h2>Назови тему</h2>';
+      html += '<p class="hint">У тебя есть 60 секунд. Угадаешь тему — победишь и получишь 2 очка. Ошибёшься — победят мирные.</p>';
       html += '<div class="timer small" data-timer>--:--</div>';
-      html += '<div class="loc-grid">';
-      ((state.info && state.info.locations) || []).forEach(function (loc) {
-        var sel = state.pendingGuess && state.pendingGuess.id === loc.id;
-        html += '<button type="button" class="loc-btn' + (sel ? ' selected' : '') + '" data-action="guess-pick" data-id="' + esc(loc.id) + '" data-name="' + esc(loc.name) + '">' + esc(loc.name) + '</button>';
-      });
-      html += '</div>';
+      html += '<div class="guess-picker"><label class="field-label" for="guess-select">Тема из колоды</label>';
+      html += '<select id="guess-select" class="input select-input">' + guessOptionsHtml() + '</select></div>';
       html += '<div id="guess-confirm-slot">' + guessConfirmHtml() + '</div>';
       html += '</section>';
     } else {
       html += '<section class="card guess-card">';
       html += '<div class="eyebrow">Голосование завершено</div>';
       html += '<h2>Шпион — ' + esc(playerName(room, room.accused_id)) + '</h2>';
-      html += '<p class="hint">Шпион пытается угадать локацию. Если угадает — победит. Если ошибётся или не успеет за 60 секунд — победим мы.</p>';
+      html += '<p class="hint">Шпион пытается угадать тему. Если угадает — победит. Если ошибётся или не успеет за 60 секунд — победим мы.</p>';
       html += '<div class="timer small" data-timer>--:--</div>';
       html += '<div class="guessing-dots" aria-hidden="true"><span></span><span></span><span></span></div>';
       html += '</section>';
     }
-    html += '<section class="card tip-card"><b>Шпион думает…</b><p>Вспомните, какие ответы он давал и куда смотрел. Вдруг он уже спалился с локацией?</p></section>';
+    html += '<section class="card tip-card"><b>Шпион думает…</b><p>Вспомните, какие ответы он давал и куда смотрел. Вдруг он уже спалился с темой?</p></section>';
     html += '</div>';
     html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + room.players.length + '</span></h2></div>' +
       playersListHtml(room, {}) + '</aside>';
@@ -852,8 +901,8 @@
 
     html += '<section class="card reveal-card">';
     html += '<div class="reveal-row"><div class="reveal-label">Шпион</div><div class="reveal-value dire">' + esc(room.spy_name || '—') + '</div></div>';
-    var loc = room.location || { name: '—', desc: '' };
-    html += '<div class="reveal-row"><div class="reveal-label">Локация</div><div class="reveal-value radiant">' + esc(loc.name) + '</div><div class="reveal-desc">' + esc(loc.desc) + '</div></div>';
+    var theme = room.theme || { name: '—', desc: '' };
+    html += '<div class="reveal-row"><div class="reveal-label">Тема</div><div class="reveal-value radiant">' + esc(theme.name) + '</div><div class="reveal-desc">' + esc(theme.desc) + '</div></div>';
 
     var triedGuess = room.spy_guess_correct !== null || (room.spy_guess === null && room.accused_id && room.accused_id === room.spy_id);
     if (triedGuess) {
@@ -861,7 +910,7 @@
       if (room.spy_guess) {
         html += '<div class="reveal-value">«' + esc(room.spy_guess) + '»<span class="tag ' + (room.spy_guess_correct ? 'ok' : 'bad') + '">' + (room.spy_guess_correct ? 'верно' : 'мимо') + '</span></div>';
       } else {
-        html += '<div class="reveal-value">Не успел назвать локацию</div>';
+        html += '<div class="reveal-value">Не успел назвать тему</div>';
       }
       html += '</div>';
     }
@@ -898,17 +947,22 @@
       html += '</li>';
     });
     html += '</ul>';
+    var noThemes = room.themes_left != null && room.themes_left <= 0;
+    var enoughPlayers = room.players.length >= room.min_players;
     html += '<div class="result-actions">';
     if (isHost) {
-      html += '<button type="button" class="btn primary big" data-action="start">Следующий раунд</button>';
+      html += '<button type="button" class="btn primary big" data-action="start"' + ((noThemes || !enoughPlayers) ? ' disabled' : '') + '>Следующий раунд</button>';
       html += '<button type="button" class="btn secondary" data-action="to-lobby">В лобби</button>';
     } else {
       html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока хост запустит следующий раунд.</span></div>';
     }
     html += '</div>';
-    if (isHost && room.players.length < room.min_players) {
+    if (noThemes) {
+      html += '<p class="hint game-note">Темы закончились: все темы из колоды уже сыграны. Добавьте новые темы в колоду, чтобы продолжить.</p>';
+    } else if (!enoughPlayers) {
       html += '<p class="hint game-note">Для нового раунда нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
     }
+    html += '<p class="hint game-note">Осталось тем в колоде: <b>' + esc(room.themes_left != null ? room.themes_left : 0) + '</b> из ' + esc(room.themes_total || 0) + '.</p>';
     html += '</section>';
 
     html += '</div>';
@@ -990,6 +1044,15 @@
       }
     });
 
+    appEl.addEventListener('change', function (ev) {
+      var t = ev.target;
+      if (t && t.id === 'guess-select') {
+        var theme = t.value ? themeById(t.value) : null;
+        state.pendingGuess = theme ? { id: theme.id, name: theme.name } : null;
+        updateGuessConfirm();
+      }
+    });
+
     document.addEventListener('click', function (ev) {
       var el = ev.target && ev.target.closest ? ev.target.closest('[data-modal-close]') : null;
       if (el) closeModal();
@@ -1004,7 +1067,7 @@
     });
 
     $('btn-rules').addEventListener('click', function () { openModal('Правила игры', rulesHtml()); });
-    $('btn-locations').addEventListener('click', function () { openModal('Локации Dota 2', locationsHtml()); });
+    $('btn-themes').addEventListener('click', openThemesModal);
     $('brand-link').addEventListener('click', function (ev) {
       // Если игрок уже в комнате, не выкидываем его случайным кликом по логотипу.
       if (state.session) ev.preventDefault();

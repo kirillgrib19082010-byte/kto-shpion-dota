@@ -4,3 +4,5 @@ __pycache__/
 venv/
 *.log
 .DS_Store
+data/used_themes.json
+data/used_themes.json.tmp

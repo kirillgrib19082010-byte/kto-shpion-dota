@@ -183,6 +183,8 @@ body {
 .text-dire { color: #ff7a6e; text-shadow: 0 0 28px rgba(255, 107, 94, .32); }
 .hero-lead { margin: 0 auto; max-width: 620px; color: var(--muted); font-size: 16px; line-height: 1.55; }
 
+.home-notice { max-width: 620px; margin: 18px auto 0; text-align: center; }
+
 .home-grid {
   display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
   gap: 18px; align-items: start; margin-top: 28px;
@@ -467,6 +469,19 @@ body {
 .loc-btn.selected { border-color: rgba(255, 107, 94, .7); background: rgba(255, 107, 94, .15); box-shadow: 0 0 0 1px rgba(255, 107, 94, .3); }
 .loc-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .loc-btn:disabled { opacity: .55; }
+.guess-picker { margin-top: 16px; }
+.select-input {
+  -webkit-appearance: none; appearance: none; cursor: pointer;
+  padding-right: 42px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 20px) 21px, calc(100% - 15px) 21px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  text-overflow: ellipsis;
+}
+.select-input option, .select-input optgroup { background: #182127; color: var(--text); font-weight: 600; }
 .guess-confirm {
   margin-top: 14px; padding: 12px; border-radius: 13px;
   border: 1px solid rgba(255, 107, 94, .4); background: rgba(255, 107, 94, .08);
@@ -569,6 +584,11 @@ body {
   background: rgba(255, 255, 255, .025); font-size: 13px; font-weight: 600; color: #dfe8e1;
 }
 .loc-modal-note { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.theme-cat-title {
+  margin: 16px 0 6px; font-size: 11px; letter-spacing: .12em; text-transform: uppercase;
+  font-weight: 800; color: var(--muted);
+}
+.theme-cat-title .count { margin-left: 4px; font-size: 11.5px; }
 
 .toast {
   position: fixed; left: 50%; bottom: 22px; z-index: 200;

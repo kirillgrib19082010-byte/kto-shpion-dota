@@ -1,30 +1,40 @@
 """Логика игры «Кто шпион? Dota 2 edition».
 
 Правила раунда:
-- все игроки получают одну локацию из Dota 2, кроме одного шпиона;
-- пока идёт обсуждение, все видят только свою роль (мирный — локацию, шпион — ничего);
-- затем все голосуют: при равенстве голосов или обвинении не того побеждает шпион;
-- если обвинили шпиона, он получает 60 секунд на попытку угадать локацию;
+- случайная тема из колоды достаётся всем мирным (название + описание);
+- один случайный игрок — шпион: он знает, что он шпион, но темы не видит;
+- первый спрашивающий выбирается случайно, но шпион может выпасть первым
+  чуть реже мирного (вес SPY_FIRST_SPEAKER_WEIGHT против 1.0);
+- голосование: если обвинили шпиона — он получает 60 секунд на попытку
+  угадать тему; угадал — победа шпиона, ошибся или не успел — победа мирных;
+- если обвинили мирного, голоса разделились или никто не голосовал —
+  побеждает шпион;
 - очки: шпион +2 за победу, каждый мирный +1 за победу мирных.
 
-Хранилище полностью в памяти, потокобезопасное. Ничего не пишется на диск.
+Тема расходуется навсегда: выпавшая тема помечается использованной в
+JSON-файле и больше не выпадает ни в этой комнате, ни в новых комнатах,
+ни после перезапуска сервера. Комнаты и очки хранятся в памяти.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import random
 import re
 import secrets
+import sys
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
-from locations import LOCATIONS
+from themes import CATEGORIES, THEMES
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -32,11 +42,21 @@ ROUND_CHOICES = (180, 300, 480)
 DEFAULT_ROUND_SECONDS = 300
 VOTING_SECONDS = 90
 GUESS_SECONDS = 60
+SPY_FIRST_SPEAKER_WEIGHT = 0.75  # шпион может говорить первым, но чуть реже мирного
 NAME_MAX = 18
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 CODE_LEN = 4
 ROOM_IDLE_SECONDS = 6 * 3600
 MAX_ROOMS = 150
+
+USED_THEMES_ENV = "SPY_DOTA_USED_FILE"
+DEFAULT_USED_FILE = Path(__file__).resolve().parent / "data" / "used_themes.json"
+
+
+def default_used_file() -> Path:
+    """Путь к файлу использованных тем (можно переопределить через env)."""
+    raw = os.environ.get(USED_THEMES_ENV, "").strip()
+    return Path(raw) if raw else DEFAULT_USED_FILE
 
 
 class GameError(Exception):
@@ -65,7 +85,7 @@ class Room:
     phase: str = "lobby"  # lobby | playing | voting | spy_guess | result
     round_number: int = 0
     settings: dict[str, int] = field(default_factory=lambda: {"round_seconds": DEFAULT_ROUND_SECONDS})
-    location: dict[str, str] | None = None
+    theme: dict[str, str] | None = None
     spy_id: str | None = None
     spy_name: str | None = None
     participants: list[str] = field(default_factory=list)
@@ -94,22 +114,149 @@ class Room:
 
 
 class GameStore:
-    """Все комнаты и операции над ними. Один экземпляр на сервер."""
+    """Все комнаты, колода тем и учёт использованных тем. Один экземпляр на сервер."""
 
     def __init__(
         self,
-        locations: list[dict[str, str]] | None = None,
+        themes: list[dict[str, Any]] | None = None,
         rng: Any = None,
         now_func: Callable[[], float] | None = None,
+        used_file: str | os.PathLike[str] | None = None,
+        persist: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         self._rooms: dict[str, Room] = {}
-        self._locations = [dict(loc) for loc in (LOCATIONS if locations is None else locations)]
-        if not self._locations:
-            raise ValueError("Нужна хотя бы одна локация")
-        self._location_by_id = {loc["id"]: loc for loc in self._locations}
+        raw_themes = THEMES if themes is None else themes
+        self._themes = [self._normalize_theme(t) for t in raw_themes]
+        if not self._themes:
+            raise ValueError("Нужна хотя бы одна тема")
+        theme_ids = [t["id"] for t in self._themes]
+        if len(set(theme_ids)) != len(theme_ids):
+            raise ValueError("id тем должны быть уникальны")
+        self._theme_by_id = {t["id"]: t for t in self._themes}
+        self._theme_order = {t["id"]: i for i, t in enumerate(self._themes)}
         self._rng = rng or random.Random()
         self._now = now_func or time.time
+        self._persist = persist
+        self._used_file: Path | None = None
+        if persist:
+            self._used_file = Path(used_file) if used_file is not None else default_used_file()
+        self._used_ids: set[str] = set()
+        self._load_used_locked()
+
+    # ------------------------------------------------------------------ #
+    #  Колода и учёт использованных тем                                  #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _normalize_theme(raw: Any) -> dict[str, str]:
+        if not isinstance(raw, dict):
+            raise ValueError("Тема должна быть словарём")
+        tid = raw.get("id")
+        name = raw.get("name")
+        desc = raw.get("desc")
+        category = raw.get("category", "")
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError("У темы должен быть непустой id")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"У темы {tid!r} должно быть название")
+        if not isinstance(desc, str) or not desc.strip():
+            raise ValueError(f"У темы {tid!r} должно быть описание")
+        if not isinstance(category, str):
+            category = ""
+        return {
+            "id": tid.strip(),
+            "name": name.strip(),
+            "desc": desc.strip(),
+            "category": category.strip(),
+        }
+
+    @staticmethod
+    def _category_name(category: str | None) -> str:
+        if not category:
+            return "Темы"
+        return CATEGORIES.get(category, category)
+
+    @property
+    def themes_total(self) -> int:
+        return len(self._themes)
+
+    def themes_left(self) -> int:
+        with self._lock:
+            return len(self._available_themes_locked())
+
+    def used_theme_ids(self) -> list[str]:
+        with self._lock:
+            return [t["id"] for t in self._themes if t["id"] in self._used_ids]
+
+    def themes_catalog(self) -> list[dict[str, str]]:
+        """Все темы колоды без разбивки на пары — для окна «Темы» и выбора догадки."""
+        cat_order = {cid: i for i, cid in enumerate(CATEGORIES)}
+        ordered = sorted(
+            self._themes,
+            key=lambda t: (
+                cat_order.get(t["category"], len(cat_order)),
+                t["category"],
+                t["name"].casefold(),
+            ),
+        )
+        return [
+            {
+                "id": t["id"],
+                "name": t["name"],
+                "category": t["category"],
+                "category_name": self._category_name(t["category"]),
+            }
+            for t in ordered
+        ]
+
+    def _available_themes_locked(self) -> list[dict[str, str]]:
+        return [t for t in self._themes if t["id"] not in self._used_ids]
+
+    def _load_used_locked(self) -> None:
+        path = self._used_file
+        if path is None:
+            return
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            print(f"[game] не удалось прочитать {path}: {exc}", file=sys.stderr, flush=True)
+            return
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            print(f"[game] файл {path} повреждён — начинаем с чистого списка тем.", file=sys.stderr, flush=True)
+            return
+        ids = data.get("used_theme_ids") if isinstance(data, dict) else data
+        if not isinstance(ids, list):
+            return
+        self._used_ids = {
+            x for x in ids if isinstance(x, str) and x in self._theme_by_id
+        }
+
+    def _save_used_locked(self) -> bool:
+        path = self._used_file
+        if path is None:
+            return True
+        payload = {
+            "version": 1,
+            "used_theme_ids": sorted(self._used_ids, key=lambda tid: self._theme_order.get(tid, 0)),
+        }
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            print(f"[game] не удалось сохранить использованные темы в {path}: {exc}", file=sys.stderr, flush=True)
+            return False
 
     # ------------------------------------------------------------------ #
     #  Публичные операции                                                #
@@ -194,20 +341,28 @@ class GameStore:
                     f"Нужно минимум {MIN_PLAYERS} игрока, а сейчас {len(room.players)}. Позови друзей!",
                     409, "not_enough_players",
                 )
+            available = self._available_themes_locked()
+            if not available:
+                raise GameError(
+                    "Темы закончились: все темы из колоды уже сыграны. Добавьте новые темы в колоду!",
+                    409, "no_themes",
+                )
             self._clear_round_locked(room)
             room.round_number += 1
             room.notice = ""
-            location = dict(self._rng.choice(self._locations))
+            theme = dict(self._rng.choice(available))
             spy = self._rng.choice(room.players)
-            room.location = location
+            room.theme = theme
             room.spy_id = spy.id
             room.spy_name = spy.name
             room.participants = [p.id for p in room.players]
+            # Тема выпала — сразу считаем её использованной и сохраняем на диск.
+            self._used_ids.add(theme["id"])
+            self._save_used_locked()
             room.phase = "playing"
             room.started_at = now
             room.phase_started_at = now
-            room.order = [p.id for p in room.players]
-            self._rng.shuffle(room.order)
+            room.order = self._build_order_locked(room, spy.id)
             room.turn_index = 0
             room.updated_at = now
             return self._serialize_locked(room, player.id, now)
@@ -271,21 +426,21 @@ class GameStore:
             self._resolve_vote_locked(room, now)
             return self._serialize_locked(room, player.id, now)
 
-    def guess_location(self, code: Any, player_id: Any, token: Any, location_id: Any) -> dict[str, Any]:
+    def guess_theme(self, code: Any, player_id: Any, token: Any, theme_id: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
             room = self._get_room_locked(code)
             self._tick_locked(room, now)
             player = self._auth_locked(room, player_id, token)
             if room.phase != "spy_guess":
-                raise GameError("Сейчас не время угадывать локацию.", 409, "conflict")
+                raise GameError("Сейчас не время угадывать тему.", 409, "conflict")
             if player.id != room.spy_id:
-                raise GameError("Угадывать локацию может только шпион.", 403, "forbidden")
-            if not isinstance(location_id, str):
-                raise GameError("Выбери локацию из списка.", 400, "bad_request")
-            guessed = self._location_by_id.get(location_id)
+                raise GameError("Угадывать тему может только шпион.", 403, "forbidden")
+            if not isinstance(theme_id, str):
+                raise GameError("Выбери тему из списка.", 400, "bad_request")
+            guessed = self._theme_by_id.get(theme_id)
             if guessed is None:
-                raise GameError("Такой локации нет в списке.", 400, "bad_request")
+                raise GameError("Такой темы нет в колоде.", 400, "bad_request")
             self._resolve_guess_locked(room, guessed, now)
             return self._serialize_locked(room, player.id, now)
 
@@ -311,7 +466,9 @@ class GameStore:
             self._tick_locked(room, now)
             player = self._auth_locked(room, player_id, token)
             pid = player.id
-            was_spy = pid == room.spy_id if room.phase in ("playing", "voting", "spy_guess") else False
+            leaver_name = player.name
+            active = room.phase in ("playing", "voting", "spy_guess")
+            was_spy = pid == room.spy_id if active else False
             was_participant = pid in room.participants
 
             # Убираем игрока из списков и голосов
@@ -332,10 +489,10 @@ class GameStore:
             if room.host_id == pid:
                 room.host_id = room.players[0].id
 
-            if room.phase in ("playing", "voting", "spy_guess"):
+            if active:
                 if was_spy:
                     self._finish_round_locked(
-                        room, "civilians", "Шпион покинул игру — победа мирных!", now,
+                        room, "civilians", f"Шпион ({leaver_name}) покинул игру — победа мирных!", now,
                     )
                 elif len(room.players) < MIN_PLAYERS:
                     self._clear_round_locked(room)
@@ -437,8 +594,29 @@ class GameStore:
             return None
         return room.order[room.turn_index % len(room.order)]
 
+    def _build_order_locked(self, room: Room, spy_id: str) -> list[str]:
+        """Порядок опроса: первый спрашивающий — взвешенный случай.
+
+        У мирных вес 1.0, у шпиона — SPY_FIRST_SPEAKER_WEIGHT (0.75): шпион
+        вполне может говорить первым, просто чуть реже любого мирного.
+        Остальные игроки идут в случайном порядке.
+        """
+        weights = [SPY_FIRST_SPEAKER_WEIGHT if p.id == spy_id else 1.0 for p in room.players]
+        total = sum(weights)
+        roll = self._rng.random() * total
+        first = room.players[-1]
+        upto = 0.0
+        for p, weight in zip(room.players, weights):
+            upto += weight
+            if roll < upto:
+                first = p
+                break
+        rest = [p.id for p in room.players if p.id != first.id]
+        self._rng.shuffle(rest)
+        return [first.id] + rest
+
     def _clear_round_locked(self, room: Room) -> None:
-        room.location = None
+        room.theme = None
         room.spy_id = None
         room.spy_name = None
         room.participants = []
@@ -506,21 +684,21 @@ class GameStore:
         )
 
     def _resolve_guess_locked(self, room: Room, guessed: dict[str, str] | None, now: float) -> None:
-        if guessed is not None and room.location is not None and guessed["id"] == room.location["id"]:
+        if guessed is not None and room.theme is not None and guessed["id"] == room.theme["id"]:
             self._finish_round_locked(
-                room, "spy", "Шпион угадал локацию — победа шпиона!", now,
+                room, "spy", "Шпион угадал тему — победа шпиона!", now,
                 guess_name=guessed["name"], guess_correct=True,
             )
             return
         if guessed is not None:
             self._finish_round_locked(
                 room, "civilians",
-                f"Шпион назвал «{guessed['name']}», но это не та локация — победа мирных!",
+                f"Шпион назвал «{guessed['name']}», но это не та тема — победа мирных!",
                 now, guess_name=guessed["name"], guess_correct=False,
             )
             return
         self._finish_round_locked(
-            room, "civilians", "Шпион не успел угадать локацию — победа мирных!", now,
+            room, "civilians", "Шпион не успел угадать тему — победа мирных!", now,
             guess_name=None, guess_correct=None,
         )
 
@@ -588,7 +766,7 @@ class GameStore:
             "voted_ids": [],
             "voted_count": 0,
             "accused_id": None,
-            "location": None,
+            "theme": None,
             "spy_id": None,
             "spy_name": None,
             "winner": None,
@@ -597,6 +775,8 @@ class GameStore:
             "spy_guess": None,
             "spy_guess_correct": None,
             "round_points": [],
+            "themes_left": len(self._available_themes_locked()),
+            "themes_total": len(self._themes),
         }
         you: dict[str, Any] = {
             "id": viewer.id if viewer else viewer_id,
@@ -604,7 +784,7 @@ class GameStore:
             "is_host": bool(viewer and viewer.id == room.host_id),
             "role": None,
             "voted_for": None,
-            "location": None,
+            "theme": None,
         }
 
         if phase == "playing":
@@ -618,18 +798,18 @@ class GameStore:
         elif phase == "spy_guess":
             out["accused_id"] = room.accused_id
 
-        # Роль и локация — только для себя и только пока раунд не раскрыт.
+        # Роль и тема — только для себя и только пока раунд не раскрыт.
         if phase in ("playing", "voting", "spy_guess") and viewer:
             if viewer.id == room.spy_id:
                 you["role"] = "spy"
-                you["location"] = None
+                you["theme"] = None
             elif viewer.id in room.participants:
                 you["role"] = "civilian"
-                you["location"] = dict(room.location) if room.location else None
+                you["theme"] = dict(room.theme) if room.theme else None
 
         if phase == "result":
             out["accused_id"] = room.accused_id
-            out["location"] = dict(room.location) if room.location else None
+            out["theme"] = dict(room.theme) if room.theme else None
             out["spy_id"] = room.spy_id
             out["spy_name"] = room.spy_name
             out["winner"] = room.winner

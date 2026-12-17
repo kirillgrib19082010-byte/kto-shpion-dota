@@ -22,7 +22,7 @@ from server import make_server  # noqa: E402
 class ApiTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.store = GameStore(rng=random.Random(4242))
+        cls.store = GameStore(rng=random.Random(4242), persist=False)
         cls.httpd = make_server("127.0.0.1", 0, store=cls.store)
         cls.port = cls.httpd.server_address[1]
         cls.base = f"http://127.0.0.1:{cls.port}"
@@ -153,12 +153,26 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertEqual(data["app"], APP_NAME)
         self.assertEqual(data["port"], self.port)
         self.assertIsInstance(data["lan_urls"], list)
-        self.assertIsInstance(data["locations"], list)
-        self.assertGreaterEqual(len(data["locations"]), 24)
-        for loc in data["locations"]:
-            self.assertEqual(set(loc.keys()), {"id", "name"})
-            self.assertTrue(loc["id"])
-            self.assertTrue(loc["name"])
+        self.assertNotIn("locations", data)
+        self.assertEqual(data["themes_total"], len(data["themes"]))
+        self.assertGreaterEqual(data["themes_total"], 100)
+        self.assertEqual(data["themes_left"], data["themes_total"])
+        cats = data["categories"]
+        self.assertIsInstance(cats, list)
+        self.assertEqual({c["id"] for c in cats}, {"heroes", "items", "situations", "places"})
+        for cat in cats:
+            self.assertEqual(set(cat.keys()), {"id", "name"})
+            self.assertTrue(cat["name"])
+        self.assertIsInstance(data["themes"], list)
+        seen_ids: set[str] = set()
+        for theme in data["themes"]:
+            self.assertEqual(set(theme.keys()), {"id", "name", "category", "category_name"})
+            self.assertTrue(theme["id"])
+            self.assertTrue(theme["name"])
+            self.assertNotIn(theme["id"], seen_ids)
+            seen_ids.add(theme["id"])
+            self.assertIn(theme["category"], {c["id"] for c in cats})
+            self.assertTrue(theme["category_name"])
 
 
 class BadRequestTests(ApiTestBase):
@@ -259,7 +273,7 @@ class AuthTests(ApiTestBase):
             "/api/turn": (409, "conflict"),
         }
         for path, (exp_status, exp_code) in expected.items():
-            extra = {"round_seconds": 180} if path == "/api/settings" else {"location_id": "mid"} if path == "/api/guess" else {}
+            extra = {"round_seconds": 180} if path == "/api/settings" else {"theme_id": "pudge"} if path == "/api/guess" else {}
             status, data = self.post(path, guest, **extra)
             self.assertEqual((status, data.get("code")), (exp_status, exp_code), path)
 
@@ -281,15 +295,20 @@ class AuthTests(ApiTestBase):
         status, data = self.post("/api/vote", spy, target_id=civs[0]["player_id"])
         self.assertEqual(status, 200)
         self.assertEqual(data["state"]["phase"], "spy_guess")
-        status, data = self.post("/api/guess", civs[0], location_id=room.location["id"])
+        status, data = self.post("/api/guess", civs[0], theme_id=room.theme["id"])
         self.assertEqual(status, 403)
-        status, data = self.post("/api/guess", spy, location_id="not-a-place")
+        self.assertEqual(data["code"], "forbidden")
+        status, data = self.post("/api/guess", spy, theme_id="not-a-theme")
         self.assertEqual(status, 400)
-        wrong = next(loc for loc in self.store._locations if loc["id"] != room.location["id"])
-        status, data = self.post("/api/guess", spy, location_id=wrong["id"])
+        self.assertEqual(data["code"], "bad_request")
+        wrong = next(t for t in self.store._themes if t["id"] != room.theme["id"])
+        status, data = self.post("/api/guess", spy, theme_id=wrong["id"])
         self.assertEqual(status, 200)
         self.assertEqual(data["state"]["phase"], "result")
         self.assertEqual(data["state"]["winner"], "civilians")
+        self.assertEqual(data["state"]["theme"]["id"], room.theme["id"])
+        self.assertEqual(data["state"]["spy_guess"], wrong["name"])
+        self.assertIs(data["state"]["spy_guess_correct"], False)
 
 
 class FullFlowTests(ApiTestBase):
@@ -318,12 +337,12 @@ class FullFlowTests(ApiTestBase):
         spy = next(p for p in players if p["player_id"] == room.spy_id)
         civs = [p for p in players if p["player_id"] != room.spy_id]
 
-        # у шпиона нет локации, у мирных — одна и та же
+        # у шпиона нет темы, у мирных — одна и та же
         status, data = self.get_state(spy)
         spy_state = data["state"]
         self.assertEqual(spy_state["you"]["role"], "spy")
-        self.assertIsNone(spy_state["you"]["location"])
-        self.assertIsNone(spy_state["location"])
+        self.assertIsNone(spy_state["you"]["theme"])
+        self.assertIsNone(spy_state["theme"])
         self.assertIsNone(spy_state["spy_id"])
         self.assertIsNone(spy_state["spy_name"])
         self.assertIn("turn", spy_state)
@@ -331,10 +350,11 @@ class FullFlowTests(ApiTestBase):
             status, data = self.get_state(civ)
             st = data["state"]
             self.assertEqual(st["you"]["role"], "civilian")
-            self.assertEqual(st["you"]["location"]["id"], room.location["id"])
+            self.assertEqual(st["you"]["theme"]["id"], room.theme["id"])
+            self.assertEqual(st["you"]["theme"]["desc"], room.theme["desc"])
             self.assertIsNone(st["spy_id"])
             self.assertIsNone(st["spy_name"])
-            self.assertIsNone(st["location"])
+            self.assertIsNone(st["theme"])
 
         # во время игры новый игрок не зайдёт
         status, data = self.json_call("POST", "/api/join", {"room": code, "name": "Late"})
@@ -370,20 +390,21 @@ class FullFlowTests(ApiTestBase):
         st = data["state"]
         self.assertEqual(st["phase"], "spy_guess")
         self.assertEqual(st["accused_id"], spy["player_id"])
-        self.assertIsNone(st["location"])
+        self.assertIsNone(st["theme"])
         self.assertIsNone(st["spy_id"])
         self.assertEqual(st["you"]["role"], "spy")
 
         # шпион угадывает верно
-        status, data = self.post("/api/guess", spy, location_id=room.location["id"])
+        status, data = self.post("/api/guess", spy, theme_id=room.theme["id"])
         self.assertEqual(status, 200)
         st = data["state"]
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "spy")
         self.assertEqual(st["spy_id"], spy["player_id"])
         self.assertEqual(st["spy_name"], spy["name"])
-        self.assertEqual(st["location"]["id"], room.location["id"])
-        self.assertEqual(st["spy_guess"], room.location["name"])
+        self.assertEqual(st["theme"]["id"], room.theme["id"])
+        self.assertEqual(st["theme"]["desc"], room.theme["desc"])
+        self.assertEqual(st["spy_guess"], room.theme["name"])
         self.assertIs(st["spy_guess_correct"], True)
         self.assertEqual(len(st["votes"]), 3)
         self.assertEqual([r["points"] for r in st["round_points"]], [2])
@@ -395,7 +416,8 @@ class FullFlowTests(ApiTestBase):
             status, data = self.get_state(p)
             st = data["state"]
             self.assertEqual(st["winner"], "spy")
-            self.assertIsNotNone(st["location"])
+            self.assertIsNotNone(st["theme"])
+            self.assertEqual(st["theme"]["id"], room.theme["id"])
             self.assertEqual(st["you"]["role"], "spy" if p is spy else "civilian")
             self.assertEqual(st["phase_remaining_ms"], None)
 
