@@ -9,7 +9,7 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: python server.py --no-browser
     healthCheckPath: /api/info
-    autoDeploy: true
+    autoDeployTrigger: commit
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.10
