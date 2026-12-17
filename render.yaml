@@ -1,0 +1,17 @@
+# Автодеплой на Render: https://render.com
+# Подключение: Dashboard → New → Blueprint → выбрать этот репозиторий.
+services:
+  - type: web
+    name: kto-shpion-dota
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py --no-browser
+    healthCheckPath: /api/info
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: PYTHONUNBUFFERED
+        value: "1"
