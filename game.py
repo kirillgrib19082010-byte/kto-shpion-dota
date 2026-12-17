@@ -5,8 +5,9 @@
 - один случайный игрок — шпион: он знает, что он шпион, но темы не видит;
 - первый спрашивающий выбирается случайно, но шпион может выпасть первым
   чуть реже мирного (вес SPY_FIRST_SPEAKER_WEIGHT против 1.0);
-- голосование: если обвинили шпиона — он получает 60 секунд на попытку
-  угадать тему; угадал — победа шпиона, ошибся или не успел — победа мирных;
+- голосование: если обвинили шпиона — он получает 60 секунд, чтобы вслепую
+  назвать тему (списка тем нет ни у кого); угадал — победа шпиона, ошибся или
+  не успел — победа мирных;
 - если обвинили мирного, голоса разделились или никто не голосовал —
   побеждает шпион;
 - очки: шпион +2 за победу, каждый мирный +1 за победу мирных.
@@ -31,10 +32,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from themes import CATEGORIES, THEMES
+from themes import THEMES, is_correct_guess
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -42,6 +43,7 @@ ROUND_CHOICES = (180, 300, 480)
 DEFAULT_ROUND_SECONDS = 300
 VOTING_SECONDS = 90
 GUESS_SECONDS = 60
+GUESS_MAX_LEN = 60
 SPY_FIRST_SPEAKER_WEIGHT = 0.75  # шпион может говорить первым, но чуть реже мирного
 NAME_MAX = 18
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -171,12 +173,6 @@ class GameStore:
             "category": category.strip(),
         }
 
-    @staticmethod
-    def _category_name(category: str | None) -> str:
-        if not category:
-            return "Темы"
-        return CATEGORIES.get(category, category)
-
     @property
     def themes_total(self) -> int:
         return len(self._themes)
@@ -188,27 +184,6 @@ class GameStore:
     def used_theme_ids(self) -> list[str]:
         with self._lock:
             return [t["id"] for t in self._themes if t["id"] in self._used_ids]
-
-    def themes_catalog(self) -> list[dict[str, str]]:
-        """Все темы колоды без разбивки на пары — для окна «Темы» и выбора догадки."""
-        cat_order = {cid: i for i, cid in enumerate(CATEGORIES)}
-        ordered = sorted(
-            self._themes,
-            key=lambda t: (
-                cat_order.get(t["category"], len(cat_order)),
-                t["category"],
-                t["name"].casefold(),
-            ),
-        )
-        return [
-            {
-                "id": t["id"],
-                "name": t["name"],
-                "category": t["category"],
-                "category_name": self._category_name(t["category"]),
-            }
-            for t in ordered
-        ]
 
     def _available_themes_locked(self) -> list[dict[str, str]]:
         return [t for t in self._themes if t["id"] not in self._used_ids]
@@ -426,7 +401,7 @@ class GameStore:
             self._resolve_vote_locked(room, now)
             return self._serialize_locked(room, player.id, now)
 
-    def guess_theme(self, code: Any, player_id: Any, token: Any, theme_id: Any) -> dict[str, Any]:
+    def guess_theme(self, code: Any, player_id: Any, token: Any, guess: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
             room = self._get_room_locked(code)
@@ -436,12 +411,18 @@ class GameStore:
                 raise GameError("Сейчас не время угадывать тему.", 409, "conflict")
             if player.id != room.spy_id:
                 raise GameError("Угадывать тему может только шпион.", 403, "forbidden")
-            if not isinstance(theme_id, str):
-                raise GameError("Выбери тему из списка.", 400, "bad_request")
-            guessed = self._theme_by_id.get(theme_id)
-            if guessed is None:
-                raise GameError("Такой темы нет в колоде.", 400, "bad_request")
-            self._resolve_guess_locked(room, guessed, now)
+            if not isinstance(guess, str):
+                raise GameError("Введи название темы.", 400, "bad_request")
+            text = " ".join(guess.split())
+            if not text:
+                raise GameError("Введи название темы.", 400, "bad_request")
+            if len(text) > GUESS_MAX_LEN:
+                raise GameError(
+                    f"Слишком длинное название — до {GUESS_MAX_LEN} символов.", 400, "bad_request",
+                )
+            theme = room.theme
+            correct = theme is not None and is_correct_guess(theme["id"], theme["name"], text)
+            self._resolve_guess_locked(room, text, correct, now)
             return self._serialize_locked(room, player.id, now)
 
     def to_lobby(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
@@ -645,7 +626,7 @@ class GameStore:
                 self._resolve_vote_locked(room, now)
         elif room.phase == "spy_guess":
             if now - room.phase_started_at >= GUESS_SECONDS:
-                self._resolve_guess_locked(room, None, now)
+                self._resolve_guess_locked(room, None, None, now)
 
     def _begin_voting_locked(self, room: Room, now: float) -> None:
         room.phase = "voting"
@@ -683,18 +664,20 @@ class GameStore:
             room, "spy", f"Обвинили не того: {name} — не шпион. Шпион победил!", now,
         )
 
-    def _resolve_guess_locked(self, room: Room, guessed: dict[str, str] | None, now: float) -> None:
-        if guessed is not None and room.theme is not None and guessed["id"] == room.theme["id"]:
+    def _resolve_guess_locked(
+        self, room: Room, guess_text: str | None, correct: bool | None, now: float,
+    ) -> None:
+        if guess_text is not None and correct:
             self._finish_round_locked(
                 room, "spy", "Шпион угадал тему — победа шпиона!", now,
-                guess_name=guessed["name"], guess_correct=True,
+                guess_name=guess_text, guess_correct=True,
             )
             return
-        if guessed is not None:
+        if guess_text is not None:
             self._finish_round_locked(
                 room, "civilians",
-                f"Шпион назвал «{guessed['name']}», но это не та тема — победа мирных!",
-                now, guess_name=guessed["name"], guess_correct=False,
+                f"Шпион назвал «{guess_text}», но это не та тема — победа мирных!",
+                now, guess_name=guess_text, guess_correct=False,
             )
             return
         self._finish_round_locked(

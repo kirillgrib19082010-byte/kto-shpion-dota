@@ -451,45 +451,18 @@ body {
 .vote-foot b { color: var(--text); }
 
 /* ------------------------------------------------------------------ */
-/*  Шпион угадывает локацию                                            */
+/*  Шпион вслепую угадывает тему                                       */
 /* ------------------------------------------------------------------ */
 .guess-card { padding: 22px; }
 .guess-card h2 { font-size: clamp(22px, 4.5vw, 30px); margin: 6px 0 8px; line-height: 1.15; overflow-wrap: anywhere; }
 .guess-card .timer { margin: 14px 0; }
 .guess-card .eyebrow.danger { color: #ff8f85; }
-.loc-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
-.loc-btn {
-  min-height: 46px; padding: 8px 10px; border-radius: 11px;
-  border: 1px solid var(--line); background: rgba(255, 255, 255, .03);
-  color: var(--text); font: inherit; font-size: 13px; font-weight: 700; line-height: 1.25;
-  cursor: pointer; overflow-wrap: anywhere;
-  transition: border-color .15s, background .15s;
-}
-.loc-btn:hover:not(:disabled) { border-color: rgba(255, 107, 94, .45); background: rgba(255, 107, 94, .07); }
-.loc-btn.selected { border-color: rgba(255, 107, 94, .7); background: rgba(255, 107, 94, .15); box-shadow: 0 0 0 1px rgba(255, 107, 94, .3); }
-.loc-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
-.loc-btn:disabled { opacity: .55; }
-.guess-picker { margin-top: 16px; }
-.select-input {
-  -webkit-appearance: none; appearance: none; cursor: pointer;
-  padding-right: 42px;
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
-    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
-  background-position: calc(100% - 20px) 21px, calc(100% - 15px) 21px;
-  background-size: 5px 5px, 5px 5px;
-  background-repeat: no-repeat;
-  text-overflow: ellipsis;
-}
-.select-input option, .select-input optgroup { background: #182127; color: var(--text); font-weight: 600; }
-.guess-confirm {
-  margin-top: 14px; padding: 12px; border-radius: 13px;
-  border: 1px solid rgba(255, 107, 94, .4); background: rgba(255, 107, 94, .08);
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  font-size: 13.5px;
-}
-.guess-confirm b { color: #fff; }
-.guess-confirm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.guess-form { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.guess-form .field-label { margin-bottom: 0; }
+.guess-form .input { font-size: 16px; font-weight: 700; }
+.guess-form .btn { margin-top: 4px; }
+.guess-form .error { min-height: 1.2em; margin: 0; }
+.guess-form .error:empty { display: none; }
 .guessing-dots { display: flex; gap: 6px; margin-top: 16px; }
 .guessing-dots span { width: 10px; height: 10px; border-radius: 50%; background: #ff6b5e; opacity: .35; animation: blink 1.2s infinite; }
 .guessing-dots span:nth-child(2) { animation-delay: .2s; }
@@ -578,17 +551,6 @@ body {
 .modal-body li { margin-bottom: 7px; }
 .modal-body b { color: var(--text); }
 .modal-body p { margin: 0 0 10px; }
-.loc-list-modal { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
-.loc-modal-item {
-  padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line);
-  background: rgba(255, 255, 255, .025); font-size: 13px; font-weight: 600; color: #dfe8e1;
-}
-.loc-modal-note { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
-.theme-cat-title {
-  margin: 16px 0 6px; font-size: 11px; letter-spacing: .12em; text-transform: uppercase;
-  font-weight: 800; color: var(--muted);
-}
-.theme-cat-title .count { margin-left: 4px; font-size: 11.5px; }
 
 .toast {
   position: fixed; left: 50%; bottom: 22px; z-index: 200;
@@ -634,7 +596,6 @@ body {
 }
 @media (max-width: 520px) {
   .vote-grid { grid-template-columns: 1fr; }
-  .loc-list-modal { grid-template-columns: 1fr; }
   .brand-sub { letter-spacing: .14em; }
   .brand-name { font-size: 14px; }
   .top-actions .btn { padding: 0 9px; }
@@ -644,7 +605,6 @@ body {
   .code-input { flex-basis: 104px; width: 104px; }
 }
 @media (max-width: 420px) {
-  .loc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .game-head-right { margin-left: 0; width: 100%; }
   .result-actions .btn.secondary { flex: 1 1 100%; }
 }

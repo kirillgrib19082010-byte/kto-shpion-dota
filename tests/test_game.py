@@ -29,7 +29,15 @@ from game import (  # noqa: E402
     Room,
     default_used_file,
 )
-from themes import CATEGORIES, THEMES  # noqa: E402
+from themes import (  # noqa: E402
+    CATEGORIES,
+    GUESS_ALIASES,
+    THEMES,
+    is_correct_guess,
+    normalize_guess,
+)
+
+WRONG_GUESS = "Заведомо неверная догадка"
 
 TEST_THEMES = [
     {"id": f"t{i}", "name": f"Тема {i}", "desc": f"Описание темы {i}.", "category": "test"}
@@ -96,7 +104,7 @@ def make_room(store: GameStore, count: int = 3, prefix: str = "P") -> tuple[str,
     return code, players
 
 
-def finish_round_civilians_win(store: GameStore, code: str, players: list[dict], wrong_theme_id: str | None = None) -> dict:
+def finish_round_civilians_win(store: GameStore, code: str, players: list[dict], wrong_guess: str | None = None) -> dict:
     """Все мирные голосуют за шпиона, шпион — за мирного, затем шпион ошибается с темой."""
     room = store._rooms[code]
     if room.phase == "lobby":
@@ -111,9 +119,9 @@ def finish_round_civilians_win(store: GameStore, code: str, players: list[dict],
     st = store.get_state(code, players[0]["id"], players[0]["token"])
     if st["phase"] != "spy_guess":
         raise AssertionError(f"Ожидалась фаза spy_guess, а сейчас {st['phase']}")
-    if wrong_theme_id is None:
-        wrong_theme_id = next(t["id"] for t in store._themes if t["id"] != room.theme["id"])
-    return store.guess_theme(code, spy["id"], spy["token"], wrong_theme_id)
+    if wrong_guess is None:
+        wrong_guess = WRONG_GUESS
+    return store.guess_theme(code, spy["id"], spy["token"], wrong_guess)
 
 
 class AuthPayloadTests(unittest.TestCase):
@@ -468,25 +476,25 @@ class VotingTests(unittest.TestCase):
         self.assertLessEqual(st["phase_remaining_ms"], GUESS_SECONDS * 1000)
         self.assertGreater(st["phase_remaining_ms"], (GUESS_SECONDS - 1) * 1000)
 
-        # не-шпион не может угадывать; неизвестная тема / не тот тип — 400
+        # не-шпион не может угадывать; пустой / не тот тип / слишком длинный текст — 400
         with self.assertRaises(GameError) as ctx:
-            store.guess_theme(code, civs[0]["id"], civs[0]["token"], room.theme["id"])
+            store.guess_theme(code, civs[0]["id"], civs[0]["token"], room.theme["name"])
         self.assertEqual(ctx.exception.code, "forbidden")
-        with self.assertRaises(GameError) as ctx:
-            store.guess_theme(code, spy["id"], spy["token"], "no-such-theme")
-        self.assertEqual(ctx.exception.code, "bad_request")
-        with self.assertRaises(GameError) as ctx:
-            store.guess_theme(code, spy["id"], spy["token"], None)
-        self.assertEqual(ctx.exception.code, "bad_request")
+        for bad in (None, 123, ["Пудж"], "", "   ", "я" * 61):
+            with self.assertRaises(GameError) as ctx:
+                store.guess_theme(code, spy["id"], spy["token"], bad)
+            self.assertEqual(ctx.exception.code, "bad_request", repr(bad))
 
-        st = store.guess_theme(code, spy["id"], spy["token"], room.theme["id"])
+        # верная догадка засчитывается без учёта регистра и лишних пробелов
+        typed = "  " + room.theme["name"].lower() + "  "
+        st = store.guess_theme(code, spy["id"], spy["token"], typed)
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "spy")
         self.assertEqual(st["spy_id"], spy["id"])
         self.assertEqual(st["spy_name"], spy["name"])
         self.assertEqual(st["theme"]["id"], room.theme["id"])
         self.assertEqual(st["theme"]["desc"], room.theme["desc"])
-        self.assertEqual(st["spy_guess"], room.theme["name"])
+        self.assertEqual(st["spy_guess"], room.theme["name"].lower())
         self.assertIs(st["spy_guess_correct"], True)
         self.assertEqual(st["accused_id"], spy["id"])
         self.assertEqual(len(st["votes"]), 3)
@@ -509,7 +517,7 @@ class VotingTests(unittest.TestCase):
         store.cast_vote(code, civs[1]["id"], civs[1]["token"], spy["id"])
         store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
         wrong = next(t for t in TEST_THEMES if t["id"] != room.theme["id"])
-        st = store.guess_theme(code, spy["id"], spy["token"], wrong["id"])
+        st = store.guess_theme(code, spy["id"], spy["token"], "  " + wrong["name"] + "  ")
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
         self.assertEqual(st["spy_guess"], wrong["name"])
@@ -540,7 +548,7 @@ class VotingTests(unittest.TestCase):
         self.assertIsNone(st["spy_guess_correct"])
         self.assertIn("не успел", st["result_reason"])
         with self.assertRaises(GameError) as ctx:
-            store.guess_theme(code, spy["id"], spy["token"], room.theme["id"])
+            store.guess_theme(code, spy["id"], spy["token"], room.theme["name"])
         self.assertEqual(ctx.exception.code, "conflict")
 
     def test_civilian_accused_spy_wins(self) -> None:
@@ -904,23 +912,32 @@ class LeaveTests(unittest.TestCase):
 
 class DeckAndPersistenceTests(unittest.TestCase):
     def test_themes_deck_integrity(self) -> None:
-        self.assertGreaterEqual(len(THEMES), 100)
+        self.assertGreaterEqual(len(THEMES), 200)
         ids = [t["id"] for t in THEMES]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(set(CATEGORIES), {"heroes", "items", "situations", "places"})
+        names = [t["name"].casefold() for t in THEMES]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(CATEGORIES), {"heroes", "items"})
         for t in THEMES:
             self.assertEqual(set(t), {"id", "name", "category", "desc"})
             self.assertIn(t["category"], CATEGORIES)
             self.assertTrue(t["name"].strip())
             self.assertTrue(t["desc"].strip())
-        for cid in CATEGORIES:
-            self.assertTrue(any(t["category"] == cid for t in THEMES), cid)
+        heroes = [t for t in THEMES if t["category"] == "heroes"]
+        items = [t for t in THEMES if t["category"] == "items"]
+        self.assertGreaterEqual(len(heroes), 124)
+        self.assertGreaterEqual(len(items), 70)
+        # тем из удалённых категорий (ситуации/мемы, места и механики) в колоде нет
+        names_set = {t["name"] for t in THEMES}
+        for removed in (
+            "Мид или фид", "Последний пик", "Пять керри", "Сейф-лейн", "Оффлейн",
+            "Яма Рошана", "Крипы", "Нейтралы", "Фонтан Radiant", "Трон уже падает",
+        ):
+            self.assertNotIn(removed, names_set)
         store = GameStore(persist=False)
         self.assertEqual(store.themes_total, len(THEMES))
         self.assertEqual(store.themes_left(), len(THEMES))
-        self.assertEqual(len(store.themes_catalog()), len(THEMES))
-        for item in store.themes_catalog():
-            self.assertEqual(set(item), {"id", "name", "category", "category_name"})
+        self.assertFalse(hasattr(store, "themes_catalog"))
 
     def test_empty_and_duplicate_themes_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -1061,12 +1078,12 @@ class DeckAndPersistenceTests(unittest.TestCase):
             st_civ = store.get_state(code, p["id"], p["token"])
             self.assertEqual(st_civ["you"]["role"], "civilian")
             self.assertEqual(st_civ["you"]["theme"], {"id": "b", "name": "Бета", "desc": "Два", "category": "places"})
-        # шпион угадывает по id из переданного списка
+        # шпион называет тему вслепую: текстом, без списка
         store.begin_voting(code, players[0]["id"], players[0]["token"])
         for p in civs:
             store.cast_vote(code, p["id"], p["token"], spy["id"])
         store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
-        st = store.guess_theme(code, spy["id"], spy["token"], "a")
+        st = store.guess_theme(code, spy["id"], spy["token"], "Альфа")
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
         self.assertEqual(st["spy_guess"], "Альфа")
@@ -1078,6 +1095,43 @@ class DeckAndPersistenceTests(unittest.TestCase):
         with self.assertRaises(GameError) as ctx:
             store.start_round(code, players[0]["id"], players[0]["token"])
         self.assertEqual(ctx.exception.code, "no_themes")
+
+
+class GuessMatchingTests(unittest.TestCase):
+    def test_normalize_guess(self) -> None:
+        self.assertEqual(normalize_guess("  Пудж!  "), "пудж")
+        self.assertEqual(normalize_guess("«Мьёльнир»"), "мьельнир")
+        self.assertEqual(normalize_guess("Faceless_Void"), "faceless void")
+        self.assertEqual(normalize_guess("Анти-Маг"), "анти маг")
+        self.assertEqual(normalize_guess("   \t\n "), "")
+
+    def test_guess_accepts_name_case_english_id_and_aliases(self) -> None:
+        self.assertTrue(is_correct_guess("pudge", "Пудж", "пудж"))
+        self.assertTrue(is_correct_guess("pudge", "Пудж", "  ПУДЖ! "))
+        self.assertTrue(is_correct_guess("pudge", "Пудж", "Pudge"))
+        self.assertTrue(is_correct_guess("faceless_void", "Фейслесс Войд", "faceless void"))
+        self.assertTrue(is_correct_guess("queen_of_pain", "Куин оф Пейн", "Квин оф Пейн"))
+        self.assertTrue(is_correct_guess("io", "Ио", "Висп"))
+        self.assertTrue(is_correct_guess("outworld_destroyer", "Аутворлд Дестроер", "ОД"))
+        self.assertFalse(is_correct_guess("pudge", "Пудж", "Акс"))
+        self.assertFalse(is_correct_guess("pudge", "Пудж", "Не та тема"))
+        self.assertFalse(is_correct_guess("pudge", "Пудж", "   "))
+        self.assertFalse(is_correct_guess("pudge", "Пудж", "пудж и еще что-то"))
+
+    def test_every_theme_name_is_accepted_for_itself(self) -> None:
+        for theme in THEMES:
+            self.assertTrue(
+                is_correct_guess(theme["id"], theme["name"], theme["name"]),
+                theme["id"],
+            )
+        for tid, aliases in GUESS_ALIASES.items():
+            theme = next(t for t in THEMES if t["id"] == tid)
+            for alias in aliases:
+                self.assertTrue(is_correct_guess(tid, theme["name"], alias), (tid, alias))
+
+    def test_alias_keys_exist_in_deck(self) -> None:
+        ids = {t["id"] for t in THEMES}
+        self.assertTrue(set(GUESS_ALIASES) <= ids)
 
 
 class MiscTests(unittest.TestCase):

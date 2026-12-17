@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import sys
 import threading
 import unittest
@@ -17,6 +18,7 @@ if ROOT not in sys.path:
 
 from game import APP_NAME, GameStore  # noqa: E402
 from server import make_server  # noqa: E402
+from themes import THEMES  # noqa: E402
 
 
 class ApiTestBase(unittest.TestCase):
@@ -92,6 +94,9 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertIn("/static/style.css", html)
         self.assertIn("/static/app.js", html)
         self.assertIn('id="modal"', html)
+        self.assertIn('id="btn-rules"', html)
+        self.assertNotIn("btn-themes", html)
+        self.assertNotIn("Темы</button>", html)
         self.assertIn("Content-Security-Policy", headers)
         self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
         self.assertNotIn("unsafe-eval", headers["Content-Security-Policy"])
@@ -154,25 +159,30 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertEqual(data["port"], self.port)
         self.assertIsInstance(data["lan_urls"], list)
         self.assertNotIn("locations", data)
-        self.assertEqual(data["themes_total"], len(data["themes"]))
-        self.assertGreaterEqual(data["themes_total"], 100)
+        # публичного списка тем нет: только счётчики
+        self.assertNotIn("themes", data)
+        self.assertNotIn("categories", data)
+        self.assertEqual(data["themes_total"], len(THEMES))
+        self.assertGreaterEqual(data["themes_total"], 200)
         self.assertEqual(data["themes_left"], data["themes_total"])
-        cats = data["categories"]
-        self.assertIsInstance(cats, list)
-        self.assertEqual({c["id"] for c in cats}, {"heroes", "items", "situations", "places"})
-        for cat in cats:
-            self.assertEqual(set(cat.keys()), {"id", "name"})
-            self.assertTrue(cat["name"])
-        self.assertIsInstance(data["themes"], list)
-        seen_ids: set[str] = set()
-        for theme in data["themes"]:
-            self.assertEqual(set(theme.keys()), {"id", "name", "category", "category_name"})
-            self.assertTrue(theme["id"])
-            self.assertTrue(theme["name"])
-            self.assertNotIn(theme["id"], seen_ids)
-            seen_ids.add(theme["id"])
-            self.assertIn(theme["category"], {c["id"] for c in cats})
-            self.assertTrue(theme["category_name"])
+        body = json.dumps(data, ensure_ascii=False)
+        for theme in THEMES:
+            self.assertNotIn(theme["name"], body)
+            self.assertNotIn(theme["desc"], body)
+
+    def test_frontend_has_no_theme_list(self) -> None:
+        js = self.call("GET", "/static/app.js")[2].decode("utf-8")
+        css = self.call("GET", "/static/style.css")[2].decode("utf-8")
+        for blob in (js, css):
+            self.assertNotIn("btn-themes", blob)
+            self.assertNotIn("openThemesModal", blob)
+            self.assertNotIn("themes_catalog", blob)
+        self.assertNotIn("guess-select", js)
+        self.assertIn('id="guess-input"', js)
+        self.assertIn("/api/guess", js)
+        self.assertIsNone(re.search(r"info\.themes(?!_)", js))
+        self.assertNotIn("info.categories", js)
+        self.assertNotIn("state.themes", js)
 
 
 class BadRequestTests(ApiTestBase):
@@ -273,7 +283,7 @@ class AuthTests(ApiTestBase):
             "/api/turn": (409, "conflict"),
         }
         for path, (exp_status, exp_code) in expected.items():
-            extra = {"round_seconds": 180} if path == "/api/settings" else {"theme_id": "pudge"} if path == "/api/guess" else {}
+            extra = {"round_seconds": 180} if path == "/api/settings" else {"guess": "Пудж"} if path == "/api/guess" else {}
             status, data = self.post(path, guest, **extra)
             self.assertEqual((status, data.get("code")), (exp_status, exp_code), path)
 
@@ -295,14 +305,17 @@ class AuthTests(ApiTestBase):
         status, data = self.post("/api/vote", spy, target_id=civs[0]["player_id"])
         self.assertEqual(status, 200)
         self.assertEqual(data["state"]["phase"], "spy_guess")
-        status, data = self.post("/api/guess", civs[0], theme_id=room.theme["id"])
+        status, data = self.post("/api/guess", civs[0], guess=room.theme["name"])
         self.assertEqual(status, 403)
         self.assertEqual(data["code"], "forbidden")
-        status, data = self.post("/api/guess", spy, theme_id="not-a-theme")
-        self.assertEqual(status, 400)
-        self.assertEqual(data["code"], "bad_request")
+        # без текста / не тот тип / слишком длинно — 400
+        for extra in ({}, {"guess": ""}, {"guess": "   "}, {"guess": 42}, {"guess": ["Пудж"]}, {"guess": "я" * 61}):
+            status, data = self.post("/api/guess", spy, **extra)
+            self.assertEqual(status, 400, extra)
+            self.assertEqual(data["code"], "bad_request", extra)
+        # неверная догадка текстом — победа мирных
         wrong = next(t for t in self.store._themes if t["id"] != room.theme["id"])
-        status, data = self.post("/api/guess", spy, theme_id=wrong["id"])
+        status, data = self.post("/api/guess", spy, guess=wrong["name"])
         self.assertEqual(status, 200)
         self.assertEqual(data["state"]["phase"], "result")
         self.assertEqual(data["state"]["winner"], "civilians")
@@ -394,8 +407,9 @@ class FullFlowTests(ApiTestBase):
         self.assertIsNone(st["spy_id"])
         self.assertEqual(st["you"]["role"], "spy")
 
-        # шпион угадывает верно
-        status, data = self.post("/api/guess", spy, theme_id=room.theme["id"])
+        # шпион угадывает верно: вводит название текстом (регистр и пробелы не важны)
+        guessed_text = "  " + room.theme["name"].upper() + "  "
+        status, data = self.post("/api/guess", spy, guess=guessed_text)
         self.assertEqual(status, 200)
         st = data["state"]
         self.assertEqual(st["phase"], "result")
@@ -404,7 +418,7 @@ class FullFlowTests(ApiTestBase):
         self.assertEqual(st["spy_name"], spy["name"])
         self.assertEqual(st["theme"]["id"], room.theme["id"])
         self.assertEqual(st["theme"]["desc"], room.theme["desc"])
-        self.assertEqual(st["spy_guess"], room.theme["name"])
+        self.assertEqual(st["spy_guess"], room.theme["name"].upper())
         self.assertIs(st["spy_guess_correct"], True)
         self.assertEqual(len(st["votes"]), 3)
         self.assertEqual([r["points"] for r in st["round_points"]], [2])

@@ -25,7 +25,6 @@
     acting: false,
     busy: false,
     offline: false,
-    pendingGuess: null,
     toastTimer: null
   };
 
@@ -190,7 +189,6 @@
     var phaseKey = st.code + ':' + st.phase + ':' + st.round_number;
     if (phaseKey !== state.phaseKey) {
       state.phaseKey = phaseKey;
-      state.pendingGuess = null;
       state.scrollNext = true;
     }
     var key = stateKey(st);
@@ -212,7 +210,6 @@
     state.room = null;
     state.lastKey = '';
     state.phaseKey = '';
-    state.pendingGuess = null;
     setOffline(false);
     renderHome(code || '', storeGet(NAME_KEY) || '');
     try { history.replaceState(null, '', '/'); } catch (e) { /* ignore */ }
@@ -226,7 +223,6 @@
     state.room = null;
     state.lastKey = '';
     state.phaseKey = '';
-    state.pendingGuess = null;
     state.acting = false;
     setOffline(false);
     renderHome('', storeGet(NAME_KEY) || '');
@@ -368,46 +364,18 @@
   }
 
   function rulesHtml() {
+    var total = state.info && state.info.themes_total != null ? state.info.themes_total : 208;
     return '' +
-      '<p><b>Один шпион против всех.</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам.</p>' +
+      '<p><b>Один шпион против всех.</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам. Полного списка тем не видит никто: тема раскрывается только в конце раунда.</p>' +
       '<ol>' +
       '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
       '<li><b>Голосование.</b> Когда время вышло или хост нажал кнопку, все голосуют, кто шпион. Можно голосовать только за других.</li>' +
-      '<li><b>Шпиона поймали.</b> Если больше всех голосов получил шпион, у него есть 60 секунд, чтобы угадать тему из колоды. Угадал — победа шпиона, ошибся или не успел — победа мирных.</li>' +
+      '<li><b>Шпиона поймали.</b> Если больше всех голосов получил шпион, у него есть 60 секунд, чтобы вслепую назвать тему — проверить можно только одной попыткой. Угадал — победа шпиона, ошибся или не успел — победа мирных.</li>' +
       '<li><b>Шпион ушёл от ответа.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
       '</ol>' +
       '<p><b>Очки.</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
-      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде 124 темы: герои, предметы, ситуации и места Dota 2.</p>' +
+      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2.</p>' +
       '<p><b>Совет.</b> Не называй тему прямо — иначе шпион сразу всё поймёт. Лучше спроси что-то, что поймёт только тот, кто знает тему.</p>';
-  }
-
-  function themesHtml() {
-    var info = state.info || {};
-    var themes = info.themes || [];
-    var cats = info.categories || [];
-    var left = info.themes_left != null ? info.themes_left : themes.length;
-    var total = info.themes_total != null ? info.themes_total : themes.length;
-    var html = '<p class="loc-modal-note">В колоде ' + esc(total) + ' тем, осталось неиспользованных: <b>' + esc(left) + '</b>. Каждая тема выпадает не больше одного раза: потом её не будет ни в этой комнате, ни в новой. Шпион не знает тему, но может попробовать угадать её из этого списка.</p>';
-    cats.forEach(function (cat) {
-      var items = themes.filter(function (t) { return t.category === cat.id; });
-      if (!items.length) return;
-      html += '<div class="theme-cat-title">' + esc(cat.name) + ' <span class="count">' + esc(items.length) + '</span></div>';
-      html += '<div class="loc-list-modal">';
-      items.forEach(function (t) {
-        html += '<div class="loc-modal-item">' + esc(t.name) + '</div>';
-      });
-      html += '</div>';
-    });
-    return html;
-  }
-
-  function openThemesModal() {
-    api('GET', '/api/info').then(function (info) {
-      state.info = info;
-      openModal('Темы Dota 2', themesHtml());
-    }, function () {
-      openModal('Темы Dota 2', themesHtml());
-    });
   }
 
   function handleAction(action, data, formEl) {
@@ -418,9 +386,6 @@
         break;
       case 'open-rules':
         openModal('Правила игры', rulesHtml());
-        break;
-      case 'open-themes':
-        openThemesModal();
         break;
       case 'create': {
         var nameInput = $('home-name');
@@ -475,17 +440,18 @@
       case 'vote-finish':
         postAction('/api/vote-finish', null);
         break;
-      case 'guess-reset':
-        state.pendingGuess = null;
-        var guessSelect = $('guess-select');
-        if (guessSelect) guessSelect.value = '';
-        updateGuessConfirm();
-        break;
-      case 'guess-confirm':
-        if (state.pendingGuess) {
-          postAction('/api/guess', { theme_id: state.pendingGuess.id });
+      case 'guess-submit': {
+        var guessInput = $('guess-input');
+        var guessText = guessInput ? String(guessInput.value || '').trim() : '';
+        if (!guessText) {
+          setFormError('guess', 'Введи название темы.');
+          if (guessInput) guessInput.focus();
+          return;
         }
+        setFormError('guess', '');
+        postAction('/api/guess', { guess: guessText }, formEl);
         break;
+      }
       case 'to-lobby':
         postAction('/api/to-lobby', null);
         break;
@@ -552,7 +518,7 @@
     prefillCode = String(prefillCode || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
     prefillName = prefillName || '';
     var info = state.info || {};
-    var themeTotal = info.themes_total != null ? info.themes_total : 124;
+    var themeTotal = info.themes_total != null ? info.themes_total : 208;
     var themesLeft = info.themes_left != null ? info.themes_left : themeTotal;
     var html = '';
     html += '<section class="hero">';
@@ -666,7 +632,7 @@
         html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы.</p>';
       }
     } else {
-      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ждём, пока хост начнёт раунд. Пока можно повторить правила и посмотреть темы.</span></div>';
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ждём, пока хост начнёт раунд. Пока можно повторить правила.</span></div>';
     }
 
     html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось: <b>' + esc(themesLeft) + '</b>. Использованные темы не возвращаются.</p>';
@@ -674,7 +640,7 @@
     html += '<div class="mini-rules">';
     html += '<div><b>1.</b> Все мирные видят одну тему, а шпион — нет. Он знает только, что он шпион.</div>';
     html += '<div><b>2.</b> Задавайте вопросы по кругу. Первый спрашивающий выбирается случайно — шпион тоже может им стать, но чуть реже.</div>';
-    html += '<div><b>3.</b> Поймали шпиона — у него есть шанс угадать тему. Не поймали — побеждает он.</div>';
+    html += '<div><b>3.</b> Поймали шпиона — у него есть 60 секунд, чтобы вслепую назвать тему. Не поймали — побеждает он.</div>';
     html += '</div>';
     html += '<div><button type="button" class="btn ghost small danger-text" data-action="leave">Выйти из комнаты</button></div>';
     html += '</section>';
@@ -804,50 +770,8 @@
   }
 
   // ------------------------------------------------------------------ //
-  //  Шпион угадывает тему                                               //
+  //  Шпион вслепую угадывает тему                                       //
   // ------------------------------------------------------------------ //
-
-  function themeById(id) {
-    var themes = (state.info && state.info.themes) || [];
-    for (var i = 0; i < themes.length; i++) {
-      if (themes[i].id === id) return themes[i];
-    }
-    return null;
-  }
-
-  function guessConfirmHtml() {
-    var g = state.pendingGuess;
-    if (!g) {
-      return '<p class="hint game-note">Выбери тему из списка, чтобы подтвердить догадку.</p>';
-    }
-    return '<div class="guess-confirm"><span>Твоя ставка: <b>' + esc(g.name) + '</b></span>' +
-      '<span class="guess-confirm-actions">' +
-      '<button type="button" class="btn ghost small" data-action="guess-reset">Сбросить</button>' +
-      '<button type="button" class="btn primary small" data-action="guess-confirm">Подтвердить</button>' +
-      '</span></div>';
-  }
-
-  function guessOptionsHtml() {
-    var themes = (state.info && state.info.themes) || [];
-    var cats = (state.info && state.info.categories) || [];
-    var selected = state.pendingGuess ? state.pendingGuess.id : '';
-    var html = '<option value="">— Выбери тему —</option>';
-    cats.forEach(function (cat) {
-      var items = themes.filter(function (t) { return t.category === cat.id; });
-      if (!items.length) return;
-      html += '<optgroup label="' + esc(cat.name) + '">';
-      items.forEach(function (t) {
-        html += '<option value="' + esc(t.id) + '"' + (t.id === selected ? ' selected' : '') + '>' + esc(t.name) + '</option>';
-      });
-      html += '</optgroup>';
-    });
-    return html;
-  }
-
-  function updateGuessConfirm() {
-    var slot = $('guess-confirm-slot');
-    if (slot) slot.innerHTML = guessConfirmHtml();
-  }
 
   function renderGuess(room) {
     var you = room.you;
@@ -858,17 +782,20 @@
       html += '<section class="card guess-card">';
       html += '<div class="eyebrow danger">Тебя раскусили!</div>';
       html += '<h2>Назови тему</h2>';
-      html += '<p class="hint">У тебя есть 60 секунд. Угадаешь тему — победишь и получишь 2 очка. Ошибёшься — победят мирные.</p>';
+      html += '<p class="hint">У тебя есть 60 секунд. Вспомни ответы за столом и назови тему — попытка одна. Угадаешь — победишь и получишь 2 очка, ошибёшься — победят мирные.</p>';
       html += '<div class="timer small" data-timer>--:--</div>';
-      html += '<div class="guess-picker"><label class="field-label" for="guess-select">Тема из колоды</label>';
-      html += '<select id="guess-select" class="input select-input">' + guessOptionsHtml() + '</select></div>';
-      html += '<div id="guess-confirm-slot">' + guessConfirmHtml() + '</div>';
+      html += '<form class="guess-form" data-action="guess-submit" novalidate autocomplete="off">';
+      html += '<label class="field-label" for="guess-input">Твоя догадка</label>';
+      html += '<input class="input" id="guess-input" name="guess" maxlength="60" placeholder="Название героя или предмета" autocomplete="off" autocapitalize="off" spellcheck="false">';
+      html += '<button type="submit" class="btn primary big wide">Назвать тему</button>';
+      html += '<p class="hint error" id="guess-err"></p>';
+      html += '</form>';
       html += '</section>';
     } else {
       html += '<section class="card guess-card">';
       html += '<div class="eyebrow">Голосование завершено</div>';
       html += '<h2>Шпион — ' + esc(playerName(room, room.accused_id)) + '</h2>';
-      html += '<p class="hint">Шпион пытается угадать тему. Если угадает — победит. Если ошибётся или не успеет за 60 секунд — победим мы.</p>';
+      html += '<p class="hint">Шпион пытается вслепую угадать тему. Если угадает — победит. Если ошибётся или не успеет за 60 секунд — победим мы.</p>';
       html += '<div class="timer small" data-timer>--:--</div>';
       html += '<div class="guessing-dots" aria-hidden="true"><span></span><span></span><span></span></div>';
       html += '</section>';
@@ -1044,15 +971,6 @@
       }
     });
 
-    appEl.addEventListener('change', function (ev) {
-      var t = ev.target;
-      if (t && t.id === 'guess-select') {
-        var theme = t.value ? themeById(t.value) : null;
-        state.pendingGuess = theme ? { id: theme.id, name: theme.name } : null;
-        updateGuessConfirm();
-      }
-    });
-
     document.addEventListener('click', function (ev) {
       var el = ev.target && ev.target.closest ? ev.target.closest('[data-modal-close]') : null;
       if (el) closeModal();
@@ -1067,7 +985,6 @@
     });
 
     $('btn-rules').addEventListener('click', function () { openModal('Правила игры', rulesHtml()); });
-    $('btn-themes').addEventListener('click', openThemesModal);
     $('brand-link').addEventListener('click', function (ev) {
       // Если игрок уже в комнате, не выкидываем его случайным кликом по логотипу.
       if (state.session) ev.preventDefault();
