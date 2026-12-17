@@ -370,7 +370,8 @@
       '<ol>' +
       '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
       '<li><b>Голосование.</b> Когда время вышло или хост нажал кнопку, все голосуют, кто шпион. Можно голосовать только за других.</li>' +
-      '<li><b>Шпиона поймали.</b> Если больше всех голосов получил шпион, у него есть 60 секунд, чтобы вслепую назвать тему — проверить можно только одной попыткой. Угадал — победа шпиона, ошибся или не успел — победа мирных.</li>' +
+      '<li><b>Шпиона поймали.</b> Если больше всех голосов получил шпион, у него есть 60 секунд, чтобы вслепую назвать тему — попытка одна. Мирные сразу видят настоящую тему и догадку шпиона, а затем каждый мирный голосует: «Угадал» или «Не угадал».</li>' +
+      '<li><b>Мирные решают.</b> Шпион побеждает, только если строго больше половины мирных сказали «Угадал» — тогда ему +2 очка. Если большинство сказало «Не угадал», голоса разделились, кто-то не успел за 60 секунд или шпион не назвал тему — побеждают мирные.</li>' +
       '<li><b>Шпион ушёл от ответа.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
       '</ol>' +
       '<p><b>Очки.</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
@@ -452,6 +453,9 @@
         postAction('/api/guess', { guess: guessText }, formEl);
         break;
       }
+      case 'judge':
+        postAction('/api/judge', { correct: data.correct === 'yes' });
+        break;
       case 'to-lobby':
         postAction('/api/to-lobby', null);
         break;
@@ -469,7 +473,7 @@
     var youId = room.you.id;
     var askerId = room.turn ? room.turn.asker_id : null;
     var votedMap = {};
-    (room.voted_ids || []).forEach(function (id) { votedMap[id] = true; });
+    (opts.votedIds || room.voted_ids || []).forEach(function (id) { votedMap[id] = true; });
     var html = '<ul class="player-list">';
     room.players.forEach(function (p) {
       var cls = 'player-item';
@@ -640,7 +644,7 @@
     html += '<div class="mini-rules">';
     html += '<div><b>1.</b> Все мирные видят одну тему, а шпион — нет. Он знает только, что он шпион.</div>';
     html += '<div><b>2.</b> Задавайте вопросы по кругу. Первый спрашивающий выбирается случайно — шпион тоже может им стать, но чуть реже.</div>';
-    html += '<div><b>3.</b> Поймали шпиона — у него есть 60 секунд, чтобы вслепую назвать тему. Не поймали — побеждает он.</div>';
+    html += '<div><b>3.</b> Поймали шпиона — у него 60 секунд, чтобы вслепую назвать тему. Мирные видят тему и догадку и большинством решают, угадал ли он. Не поймали — побеждает он.</div>';
     html += '</div>';
     html += '<div><button type="button" class="btn ghost small danger-text" data-action="leave">Выйти из комнаты</button></div>';
     html += '</section>';
@@ -782,7 +786,7 @@
       html += '<section class="card guess-card">';
       html += '<div class="eyebrow danger">Тебя раскусили!</div>';
       html += '<h2>Назови тему</h2>';
-      html += '<p class="hint">У тебя есть 60 секунд. Вспомни ответы за столом и назови тему — попытка одна. Угадаешь — победишь и получишь 2 очка, ошибёшься — победят мирные.</p>';
+      html += '<p class="hint">У тебя есть 60 секунд. Вспомни ответы за столом и назови тему — попытка одна. Мирные увидят твою догадку и настоящую тему и решат, угадал ли ты. Если больше половины скажут «Угадал» — победа шпиона и 2 очка, иначе победят мирные.</p>';
       html += '<div class="timer small" data-timer>--:--</div>';
       html += '<form class="guess-form" data-action="guess-submit" novalidate autocomplete="off">';
       html += '<label class="field-label" for="guess-input">Твоя догадка</label>';
@@ -795,15 +799,72 @@
       html += '<section class="card guess-card">';
       html += '<div class="eyebrow">Голосование завершено</div>';
       html += '<h2>Шпион — ' + esc(playerName(room, room.accused_id)) + '</h2>';
-      html += '<p class="hint">Шпион пытается вслепую угадать тему. Если угадает — победит. Если ошибётся или не успеет за 60 секунд — победим мы.</p>';
+      html += '<p class="hint">Шпион пытается вслепую угадать тему. Как только он назовёт вариант, вы увидите его и настоящую тему — и решите, угадал ли он. Если не успеет за 60 секунд — победим мы.</p>';
       html += '<div class="timer small" data-timer>--:--</div>';
       html += '<div class="guessing-dots" aria-hidden="true"><span></span><span></span><span></span></div>';
       html += '</section>';
     }
-    html += '<section class="card tip-card"><b>Шпион думает…</b><p>Вспомните, какие ответы он давал и куда смотрел. Вдруг он уже спалился с темой?</p></section>';
+    html += '<section class="card tip-card"><b>Шпион думает…</b><p>Вспомните, какие ответы он давал и куда смотрел. Как только он назовёт тему, вы увидите её и сможете вынести вердикт.</p></section>';
     html += '</div>';
     html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + room.players.length + '</span></h2></div>' +
       playersListHtml(room, {}) + '</aside>';
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  Мирные решают, угадал ли шпион                                     //
+  // ------------------------------------------------------------------ //
+
+  function renderJudging(room) {
+    var you = room.you;
+    var isSpy = you.role === 'spy';
+    var total = room.judge_total || 0;
+    var decided = (room.judge_voted_ids || []).length;
+    var pct = total ? Math.round((decided / total) * 100) : 0;
+    var theme = room.theme || { name: '—', desc: '' };
+    var spyName = playerName(room, room.accused_id);
+
+    var html = gameHead(room, 'Мирные решают', 'radiant');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card guess-card judge-card">';
+    html += '<div class="eyebrow">Голосование завершено · шпион — ' + esc(spyName) + '</div>';
+    html += '<h2>Угадал ли шпион?</h2>';
+    html += '<div class="judge-compare">';
+    html += '<div class="judge-side answer"><div class="judge-label">Тема раунда</div><div class="judge-theme">' + esc(theme.name) + '</div><div class="judge-desc">' + esc(theme.desc) + '</div></div>';
+    html += '<div class="judge-vs" aria-hidden="true">?</div>';
+    html += '<div class="judge-side guess"><div class="judge-label">Догадка шпиона</div><div class="judge-guess">«' + esc(room.spy_guess || '—') + '»</div><div class="judge-desc">' + esc(spyName) + ' назвал это вслепую</div></div>';
+    html += '</div>';
+    html += '<div class="judge-timer-row"><div class="timer small" data-timer>--:--</div><div class="timer-label">до вердикта</div></div>';
+
+    if (isSpy) {
+      html += '<div class="waiting-box judge-wait"><span class="pulse-dot"></span><span>Твоя догадка на суде у мирных. Они решают, угадал ли ты, — ждём вердикт.</span></div>';
+    } else {
+      html += '<div class="judge-choose">';
+      html += '<div class="judge-choose-label">Твой вердикт</div>';
+      html += '<div class="judge-buttons">';
+      html += '<button type="button" class="judge-btn yes' + (you.judge_vote === true ? ' selected' : '') + '" data-action="judge" data-correct="yes">Угадал</button>';
+      html += '<button type="button" class="judge-btn no' + (you.judge_vote === false ? ' selected' : '') + '" data-action="judge" data-correct="no">Не угадал</button>';
+      html += '</div>';
+      if (you.judge_vote === true) {
+        html += '<p class="hint judge-hint">Ты сказал: <b>угадал</b>. Можно передумать, пока раунд не завершён.</p>';
+      } else if (you.judge_vote === false) {
+        html += '<p class="hint judge-hint">Ты сказал: <b>не угадал</b>. Можно передумать, пока раунд не завершён.</p>';
+      } else {
+        html += '<p class="hint judge-hint">Сравни догадку с темой и выбери вариант. Решает большинство мирных.</p>';
+      }
+      html += '</div>';
+    }
+
+    html += '<div class="vote-progress judge-progress"><span>Решили: <b>' + esc(decided) + ' из ' + esc(total) + '</b></span>';
+    html += '<span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+    html += '<div class="judge-tally"><span class="judge-count yes">Угадал: <b>' + esc(room.judge_yes_count || 0) + '</b></span><span class="judge-count no">Не угадал: <b>' + esc(room.judge_no_count || 0) + '</b></span></div>';
+    html += '</section>';
+    html += '<section class="card tip-card"><b>Как решаем</b><p>Шпион победит, только если строго больше половины мирных скажут «Угадал». Если большинство против, голоса разделились или кто-то не успел — побеждают мирные. Раунд закончится сразу, как только исход станет ясен.</p></section>';
+    html += '</div>';
+    html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + room.players.length + '</span></h2></div>' +
+      playersListHtml(room, { showVoted: true, votedIds: room.judge_voted_ids }) +
+      '<div class="legend"><span class="voted-mark">✓</span> уже решил</div></aside>';
     html += '</div>';
     return html;
   }
@@ -831,15 +892,30 @@
     var theme = room.theme || { name: '—', desc: '' };
     html += '<div class="reveal-row"><div class="reveal-label">Тема</div><div class="reveal-value radiant">' + esc(theme.name) + '</div><div class="reveal-desc">' + esc(theme.desc) + '</div></div>';
 
-    var triedGuess = room.spy_guess_correct !== null || (room.spy_guess === null && room.accused_id && room.accused_id === room.spy_id);
+    var triedGuess = room.spy_guess !== null || room.spy_guess_correct !== null ||
+      (room.accused_id && room.accused_id === room.spy_id);
     if (triedGuess) {
       html += '<div class="reveal-row"><div class="reveal-label">Догадка шпиона</div>';
       if (room.spy_guess) {
-        html += '<div class="reveal-value">«' + esc(room.spy_guess) + '»<span class="tag ' + (room.spy_guess_correct ? 'ok' : 'bad') + '">' + (room.spy_guess_correct ? 'верно' : 'мимо') + '</span></div>';
+        var verdictTag;
+        if (room.spy_guess_correct === true) verdictTag = '<span class="tag ok">угадал</span>';
+        else if (room.spy_guess_correct === false) verdictTag = '<span class="tag bad">не угадал</span>';
+        else verdictTag = '<span class="tag neutral">без вердикта</span>';
+        html += '<div class="reveal-value">«' + esc(room.spy_guess) + '»' + verdictTag + '</div>';
+        if (room.spy_guess_correct === true) html += '<div class="reveal-desc">Мирные подтвердили, что догадка верная.</div>';
+        else if (room.spy_guess_correct === false) html += '<div class="reveal-desc">Мирные решили, что догадка неверная.</div>';
       } else {
         html += '<div class="reveal-value">Не успел назвать тему</div>';
       }
       html += '</div>';
+    }
+
+    if (room.judge_votes && room.judge_votes.length) {
+      html += '<div class="reveal-row"><div class="reveal-label">Как решали мирные</div><div class="votes-wrap">';
+      room.judge_votes.forEach(function (j) {
+        html += '<span class="vote-chip ' + (j.correct ? 'judge-yes' : 'judge-no') + '">' + esc(j.voter_name) + ' <span class="arrow">→</span> <span class="target">' + (j.correct ? 'угадал' : 'не угадал') + '</span></span>';
+      });
+      html += '</div></div>';
     }
 
     html += '<div class="reveal-row"><div class="reveal-label">Как голосовали</div>';
@@ -909,6 +985,7 @@
       case 'playing': html = renderPlaying(room); break;
       case 'voting': html = renderVoting(room); break;
       case 'spy_guess': html = renderGuess(room); break;
+      case 'judging': html = renderJudging(room); break;
       case 'result': html = renderResult(room); break;
       default:
         html = '<section class="card center-card"><h2>Неизвестная фаза</h2><p class="hint">Обнови страницу — возможно, сервер обновился.</p></section>';

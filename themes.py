@@ -8,8 +8,6 @@
 
 from __future__ import annotations
 
-import re
-
 CATEGORIES: dict[str, str] = {
     "heroes": "Герои",
     "items": "Предметы",
@@ -235,46 +233,6 @@ THEMES: list[dict[str, str]] = [
     for tid, name, desc in rows
 ]
 
-# Дополнительные варианты написания, которые тоже считаются верной догадкой.
-# Наружу (в API и интерфейс) этот список не отдаётся.
-GUESS_ALIASES: dict[str, tuple[str, ...]] = {
-    "nature_prophet": ("Нейчурс Профет", "Нейчур Профет",),
-    "crystal_maiden": ("Кристал Мэйден",),
-    "juggernaut": ("Джагернаут",),
-    "mjollnir": ("Мьёлнир", "Мйольнир",),
-    "storm_spirit": ("Шторм",),
-    "skywrath_mage": ("Скайврат Маг",),
-    "windranger": ("Винд Рейнджер",),
-    "timbersaw": ("Тимберсав",),
-    "keeper_of_the_light": ("Кипер оф зе Лайт",),
-    "queen_of_pain": ("Квин оф Пейн",),
-    "outworld_destroyer": ("ОД", "Аутворлд",),
-    "techies": ("Течиз",),
-    "io": ("Висп",),
-    "bloodseeker": ("Блад Сикер",),
-    "drow_ranger": ("Дроу",),
-    "tusk": ("Таск",),
-    "pangolier": ("Панголиер",),
-    "ancient_apparition": ("Аппаришн",),
-    "shadow_blade": ("Шадоу Блейд",),
-    "aeon_disk": ("Эон Диск",),
-    "heavens_halberd": ("Хэвенс Халберд",),
-    "shivas_guard": ("Шивас Гард",),
-    "orchid": ("Оркид",),
-    "euls": ("Эулс",),
-    "hood_of_defiance": ("Худ оф Дефайанс",),
-    "vladmirs_offering": ("Владмирс Офферинг",),
-    "helm_of_the_dominator": ("Хелм оф Доминатор",),
-    "magic_wand": ("Мэджик Ванд",),
-    "urn_of_shadows": ("Урна оф Шадоус",),
-    "mask_of_madness": ("Маска",),
-    "ghost_scepter": ("Гост",),
-    "ringmaster": ("Рингмастер", "Ringmaster",),
-    "kez": ("Kez",),
-    "largo": ("Largo",),
-    "bex_and_bogg": ("Бекс и Богг", "Бекс", "Bex & Bogg", "Bex",),
-}
-
 
 def _validate() -> None:
     ids: set[str] = set()
@@ -286,30 +244,6 @@ def _validate() -> None:
         ids.add(theme["id"])
         if not theme["name"].strip() or not theme["desc"].strip():
             raise ValueError(f"Пустая тема: {theme['id']}")
-    for tid in GUESS_ALIASES:
-        if tid not in ids:
-            raise ValueError(f"Псевдоним для неизвестной темы: {tid}")
 
 
 _validate()
-
-
-def normalize_guess(text: str) -> str:
-    """Приводит догадку к виду для сравнения: регистр, ё→е, знаки, пробелы."""
-    s = text.casefold().replace("ё", "е")
-    s = re.sub(r"[^\w\s]", " ", s).replace("_", " ")
-    return " ".join(s.split())
-
-
-def _accepted_guess_forms(theme_id: str, theme_name: str) -> set[str]:
-    forms = {theme_name, theme_id, theme_id.replace("_", " ")}
-    forms.update(GUESS_ALIASES.get(theme_id, ()))
-    return {n for n in (normalize_guess(f) for f in forms) if n}
-
-
-def is_correct_guess(theme_id: str, theme_name: str, text: str) -> bool:
-    """Проверяет догадку шпиона: название темы, псевдонимы или id по-английски."""
-    normalized = normalize_guess(text)
-    if not normalized:
-        return False
-    return normalized in _accepted_guess_forms(theme_id, theme_name)

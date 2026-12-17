@@ -57,6 +57,7 @@ ACTION_ROUTES = {
     "/api/vote",
     "/api/vote-finish",
     "/api/guess",
+    "/api/judge",
     "/api/to-lobby",
     "/api/leave",
 }
@@ -256,6 +257,8 @@ class GameRequestHandler(BaseHTTPRequestHandler):
             state = store.finish_voting(code, player_id, token)
         elif path == "/api/guess":
             state = store.guess_theme(code, player_id, token, data.get("guess"))
+        elif path == "/api/judge":
+            state = store.judge_guess(code, player_id, token, data.get("correct"))
         elif path == "/api/to-lobby":
             state = store.to_lobby(code, player_id, token)
         elif path == "/api/leave":

@@ -469,6 +469,69 @@ body {
 .guessing-dots span:nth-child(3) { animation-delay: .4s; }
 @keyframes blink { 50% { opacity: 1; transform: translateY(-2px); } }
 
+/* Мирные решают, угадал ли шпион */
+.judge-compare {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 10px; align-items: stretch; margin: 12px 0 4px;
+}
+.judge-side {
+  padding: 14px; border-radius: 14px; min-width: 0;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, .025);
+}
+.judge-side.answer { border-color: rgba(126, 217, 87, .32); background: rgba(126, 217, 87, .06); }
+.judge-side.guess { border-color: rgba(255, 107, 94, .32); background: rgba(255, 107, 94, .06); }
+.judge-label {
+  font-size: 11px; letter-spacing: .12em; text-transform: uppercase;
+  color: var(--muted); font-weight: 800; margin-bottom: 6px;
+}
+.judge-theme, .judge-guess {
+  font-size: clamp(19px, 4vw, 26px); font-weight: 800; line-height: 1.15; overflow-wrap: anywhere;
+}
+.judge-theme { color: #b1ec97; }
+.judge-guess { color: #ff9a90; }
+.judge-desc { font-size: 12.5px; color: var(--muted); line-height: 1.45; margin-top: 6px; overflow-wrap: anywhere; }
+.judge-vs {
+  align-self: center; width: 34px; height: 34px; border-radius: 50%;
+  display: grid; place-items: center; flex: none;
+  background: var(--panel-2); border: 1px solid var(--line-strong);
+  color: var(--gold); font-weight: 800; font-size: 16px;
+}
+.judge-timer-row { display: flex; align-items: baseline; justify-content: center; gap: 10px; margin: 12px 0 6px; }
+.judge-timer-row .timer { margin: 0; line-height: 1; }
+.judge-timer-row .timer-label { margin-top: 0; }
+.judge-choose { margin-top: 10px; }
+.judge-choose-label {
+  font-size: 11.5px; font-weight: 800; letter-spacing: .09em; text-transform: uppercase;
+  color: var(--muted); margin-bottom: 8px;
+}
+.judge-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.judge-btn {
+  height: 54px; padding: 0 14px; border-radius: 14px;
+  border: 1px solid var(--line-strong); background: var(--panel-2); color: var(--text);
+  font: inherit; font-size: 16px; font-weight: 800; cursor: pointer;
+  transition: transform .12s ease, border-color .12s ease, background .12s ease, color .12s ease;
+}
+.judge-btn:hover { transform: translateY(-1px); }
+.judge-btn:active { transform: translateY(0); }
+.judge-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.judge-btn.yes:hover, .judge-btn.yes.selected { border-color: rgba(126, 217, 87, .65); background: rgba(126, 217, 87, .16); color: #c5f3b1; }
+.judge-btn.no:hover, .judge-btn.no.selected { border-color: rgba(255, 107, 94, .65); background: rgba(255, 107, 94, .16); color: #ffc2bb; }
+.judge-hint { min-height: 1.4em; margin: 10px 0 0; }
+.judge-progress { margin: 16px 0 10px; }
+.judge-tally { display: flex; gap: 8px; flex-wrap: wrap; }
+.judge-count {
+  font-size: 12.5px; font-weight: 700; padding: 5px 10px; border-radius: 9px;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, .03); color: var(--muted);
+}
+.judge-count b { font-size: 14px; }
+.judge-count.yes b { color: #a8ea8c; }
+.judge-count.no b { color: #ff9a90; }
+.judge-wait { margin-top: 12px; }
+.vote-chip.judge-yes { border-color: rgba(126, 217, 87, .4); background: rgba(126, 217, 87, .08); }
+.vote-chip.judge-yes .target { color: #a8ea8c; font-weight: 700; }
+.vote-chip.judge-no { border-color: rgba(255, 107, 94, .4); background: rgba(255, 107, 94, .08); }
+.vote-chip.judge-no .target { color: #ff9a90; font-weight: 700; }
+
 /* ------------------------------------------------------------------ */
 /*  Итоги раунда                                                       */
 /* ------------------------------------------------------------------ */
@@ -514,6 +577,7 @@ body {
 }
 .tag.ok { background: rgba(126, 217, 87, .13); color: #a8ea8c; border: 1px solid rgba(126, 217, 87, .3); }
 .tag.bad { background: rgba(255, 107, 94, .13); color: #ffaaa1; border: 1px solid rgba(255, 107, 94, .35); }
+.tag.neutral { background: rgba(255, 255, 255, .07); color: var(--muted); border: 1px solid var(--line); }
 .score-card { display: flex; flex-direction: column; gap: 12px; }
 .score-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .score-item {
@@ -595,7 +659,9 @@ body {
   .role-card { padding: 18px 16px; border-radius: 18px; }
 }
 @media (max-width: 520px) {
-  .vote-grid { grid-template-columns: 1fr; }
+  .vote-grid, .judge-buttons { grid-template-columns: 1fr; }
+  .judge-compare { grid-template-columns: 1fr; }
+  .judge-vs { justify-self: center; width: 28px; height: 28px; }
   .brand-sub { letter-spacing: .14em; }
   .brand-name { font-size: 14px; }
   .top-actions .btn { padding: 0 9px; }

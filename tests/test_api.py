@@ -180,6 +180,8 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertNotIn("guess-select", js)
         self.assertIn('id="guess-input"', js)
         self.assertIn("/api/guess", js)
+        self.assertIn("/api/judge", js)
+        self.assertIn('data-action="judge"', js)
         self.assertIsNone(re.search(r"info\.themes(?!_)", js))
         self.assertNotIn("info.categories", js)
         self.assertNotIn("state.themes", js)
@@ -276,6 +278,7 @@ class AuthTests(ApiTestBase):
             "/api/settings": (403, "forbidden"),
             "/api/start": (403, "forbidden"),
             "/api/guess": (409, "conflict"),  # сейчас не фаза угадывания
+            "/api/judge": (409, "conflict"),  # сейчас не суд мирных
             "/api/to-lobby": (403, "forbidden"),
             "/api/vote-start": (403, "forbidden"),
             "/api/vote": (409, "conflict"),
@@ -283,11 +286,18 @@ class AuthTests(ApiTestBase):
             "/api/turn": (409, "conflict"),
         }
         for path, (exp_status, exp_code) in expected.items():
-            extra = {"round_seconds": 180} if path == "/api/settings" else {"guess": "Пудж"} if path == "/api/guess" else {}
+            if path == "/api/settings":
+                extra = {"round_seconds": 180}
+            elif path == "/api/guess":
+                extra = {"guess": "Пудж"}
+            elif path == "/api/judge":
+                extra = {"correct": True}
+            else:
+                extra = {}
             status, data = self.post(path, guest, **extra)
             self.assertEqual((status, data.get("code")), (exp_status, exp_code), path)
 
-    def test_guessing_by_civilian_forbidden(self) -> None:
+    def test_guess_and_civilian_judging_over_http(self) -> None:
         host = self.create("G1")
         a = self.join(host["code"], "G2")
         b = self.join(host["code"], "G3")
@@ -305,6 +315,9 @@ class AuthTests(ApiTestBase):
         status, data = self.post("/api/vote", spy, target_id=civs[0]["player_id"])
         self.assertEqual(status, 200)
         self.assertEqual(data["state"]["phase"], "spy_guess")
+        # судить можно только в фазе judging
+        status, data = self.post("/api/judge", civs[0], correct=True)
+        self.assertEqual((status, data["code"]), (409, "conflict"))
         status, data = self.post("/api/guess", civs[0], guess=room.theme["name"])
         self.assertEqual(status, 403)
         self.assertEqual(data["code"], "forbidden")
@@ -313,15 +326,67 @@ class AuthTests(ApiTestBase):
             status, data = self.post("/api/guess", spy, **extra)
             self.assertEqual(status, 400, extra)
             self.assertEqual(data["code"], "bad_request", extra)
-        # неверная догадка текстом — победа мирных
+
+        # шпион называет тему текстом: сервер не выносит вердикт, начинается суд мирных
         wrong = next(t for t in self.store._themes if t["id"] != room.theme["id"])
         status, data = self.post("/api/guess", spy, guess=wrong["name"])
         self.assertEqual(status, 200)
-        self.assertEqual(data["state"]["phase"], "result")
-        self.assertEqual(data["state"]["winner"], "civilians")
+        st = data["state"]
+        self.assertEqual(st["phase"], "judging")
+        self.assertEqual(st["accused_id"], spy["player_id"])
+        self.assertEqual(st["spy_guess"], wrong["name"])
+        self.assertIsNone(st["spy_guess_correct"])
+        self.assertIsNone(st["winner"])
+        self.assertEqual(st["theme"]["id"], room.theme["id"])
+        self.assertEqual(st["judge_total"], 2)
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (0, 0))
+        self.assertEqual(st["judge_voted_ids"], [])
+        self.assertEqual(st["you"]["role"], "spy")
+        self.assertIsNone(st["you"]["judge_vote"])
+
+        # шпион не может судить себя; кривые данные — 400; повторная догадка — 409
+        status, data = self.post("/api/judge", spy, correct=True)
+        self.assertEqual((status, data["code"]), (403, "forbidden"))
+        for extra in ({}, {"correct": None}, {"correct": "true"}, {"correct": "yes"}, {"correct": 1}, {"correct": 0}, {"correct": []}):
+            status, data = self.post("/api/judge", civs[0], **extra)
+            self.assertEqual(status, 400, extra)
+            self.assertEqual(data["code"], "bad_request", extra)
+        status, data = self.post("/api/guess", spy, guess=room.theme["name"])
+        self.assertEqual((status, data["code"]), (409, "conflict"))
+
+        # первый мирный сказал «угадал» — ждём второго
+        status, data = self.post("/api/judge", civs[0], correct=True)
+        self.assertEqual(status, 200)
+        st = data["state"]
+        self.assertEqual(st["phase"], "judging")
+        self.assertIs(st["you"]["judge_vote"], True)
+        self.assertEqual(st["judge_voted_ids"], [civs[0]["player_id"]])
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (1, 0))
+        status, data = self.get_state(civs[1])
+        self.assertEqual(data["state"]["you"]["judge_vote"], None)
         self.assertEqual(data["state"]["theme"]["id"], room.theme["id"])
-        self.assertEqual(data["state"]["spy_guess"], wrong["name"])
-        self.assertIs(data["state"]["spy_guess_correct"], False)
+
+        # второй сказал «не угадал» — 1:1, строгого большинства «за» нет, победа мирных
+        status, data = self.post("/api/judge", civs[1], correct=False)
+        self.assertEqual(status, 200)
+        st = data["state"]
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "civilians")
+        self.assertEqual(st["spy_guess"], wrong["name"])
+        self.assertIs(st["spy_guess_correct"], False)
+        self.assertEqual(st["theme"]["id"], room.theme["id"])
+        self.assertEqual(st["judge_total"], 2)
+        self.assertEqual(st["judge_votes"], [
+            {"voter_id": civs[0]["player_id"], "voter_name": civs[0]["name"], "correct": True},
+            {"voter_id": civs[1]["player_id"], "voter_name": civs[1]["name"], "correct": False},
+        ])
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores[spy["player_id"]], 0)
+        self.assertEqual(scores[civs[0]["player_id"]], 1)
+        self.assertEqual(scores[civs[1]["player_id"]], 1)
+        # после итогов судить уже нельзя
+        status, data = self.post("/api/judge", civs[0], correct=True)
+        self.assertEqual((status, data["code"]), (409, "conflict"))
 
 
 class FullFlowTests(ApiTestBase):
@@ -407,9 +472,45 @@ class FullFlowTests(ApiTestBase):
         self.assertIsNone(st["spy_id"])
         self.assertEqual(st["you"]["role"], "spy")
 
-        # шпион угадывает верно: вводит название текстом (регистр и пробелы не важны)
+        # шпион называет тему текстом (лишние пробелы обрезаются) — начинается суд мирных
         guessed_text = "  " + room.theme["name"].upper() + "  "
         status, data = self.post("/api/guess", spy, guess=guessed_text)
+        self.assertEqual(status, 200)
+        st = data["state"]
+        self.assertEqual(st["phase"], "judging")
+        self.assertEqual(st["accused_id"], spy["player_id"])
+        self.assertEqual(st["spy_guess"], room.theme["name"].upper())
+        self.assertIsNone(st["spy_guess_correct"])
+        # тему и догадку теперь видят все, включая шпиона
+        for p in players:
+            status, data = self.get_state(p)
+            self.assertEqual(status, 200)
+            view = data["state"]
+            self.assertEqual(view["phase"], "judging")
+            self.assertEqual(view["theme"]["id"], room.theme["id"])
+            self.assertEqual(view["theme"]["desc"], room.theme["desc"])
+            self.assertEqual(view["spy_guess"], room.theme["name"].upper())
+            self.assertEqual(view["judge_total"], 2)
+            self.assertEqual(view["judge_voted_ids"], [])
+            if p is spy:
+                self.assertEqual(view["you"]["role"], "spy")
+                self.assertIsNone(view["you"]["judge_vote"])
+            else:
+                self.assertEqual(view["you"]["role"], "civilian")
+                self.assertIsNone(view["you"]["judge_vote"])
+                self.assertEqual(view["you"]["theme"]["id"], room.theme["id"])
+
+        # шпион не судит себя
+        status, data = self.post("/api/judge", spy, correct=True)
+        self.assertEqual((status, data["code"]), (403, "forbidden"))
+        # мирные подтверждают догадку: первый «угадал» — ждём второго
+        status, data = self.post("/api/judge", civs[0], correct=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["state"]["phase"], "judging")
+        self.assertEqual(data["state"]["judge_voted_ids"], [civs[0]["player_id"]])
+        self.assertEqual((data["state"]["judge_yes_count"], data["state"]["judge_no_count"]), (1, 0))
+        # второй «угадал» — строгое большинство, победа шпиона
+        status, data = self.post("/api/judge", civs[1], correct=True)
         self.assertEqual(status, 200)
         st = data["state"]
         self.assertEqual(st["phase"], "result")
@@ -420,18 +521,24 @@ class FullFlowTests(ApiTestBase):
         self.assertEqual(st["theme"]["desc"], room.theme["desc"])
         self.assertEqual(st["spy_guess"], room.theme["name"].upper())
         self.assertIs(st["spy_guess_correct"], True)
+        self.assertEqual(st["judge_total"], 2)
+        self.assertEqual([v["correct"] for v in st["judge_votes"]], [True, True])
         self.assertEqual(len(st["votes"]), 3)
         self.assertEqual([r["points"] for r in st["round_points"]], [2])
         self.assertEqual({p["id"]: p["score"] for p in st["players"]}[spy["player_id"]], 2)
         self.assertEqual(st["accused_id"], spy["player_id"])
 
-        # в результате все видят раскрытие и свои очки
+        # в результате все видят раскрытие, вердикт мирных и свои очки
         for p in players:
             status, data = self.get_state(p)
             st = data["state"]
             self.assertEqual(st["winner"], "spy")
             self.assertIsNotNone(st["theme"])
             self.assertEqual(st["theme"]["id"], room.theme["id"])
+            self.assertEqual(st["judge_votes"], [
+                {"voter_id": civs[0]["player_id"], "voter_name": civs[0]["name"], "correct": True},
+                {"voter_id": civs[1]["player_id"], "voter_name": civs[1]["name"], "correct": True},
+            ])
             self.assertEqual(st["you"]["role"], "spy" if p is spy else "civilian")
             self.assertEqual(st["phase_remaining_ms"], None)
 

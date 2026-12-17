@@ -6,8 +6,10 @@
 - первый спрашивающий выбирается случайно, но шпион может выпасть первым
   чуть реже мирного (вес SPY_FIRST_SPEAKER_WEIGHT против 1.0);
 - голосование: если обвинили шпиона — он получает 60 секунд, чтобы вслепую
-  назвать тему (списка тем нет ни у кого); угадал — победа шпиона, ошибся или
-  не успел — победа мирных;
+  назвать тему (списка тем нет ни у кого); затем мирные видят настоящую тему
+  и догадку шпиона и решают, угадал ли он. Шпион побеждает, только если
+  строго больше половины мирных сказали «угадал». Иначе (большинство против,
+  равенство голосов, не все успели, шпион не назвал тему) побеждают мирные;
 - если обвинили мирного, голоса разделились или никто не голосовал —
   побеждает шпион;
 - очки: шпион +2 за победу, каждый мирный +1 за победу мирных.
@@ -32,10 +34,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from themes import THEMES, is_correct_guess
+from themes import THEMES
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -43,6 +45,7 @@ ROUND_CHOICES = (180, 300, 480)
 DEFAULT_ROUND_SECONDS = 300
 VOTING_SECONDS = 90
 GUESS_SECONDS = 60
+JUDGE_SECONDS = 60
 GUESS_MAX_LEN = 60
 SPY_FIRST_SPEAKER_WEIGHT = 0.75  # шпион может говорить первым, но чуть реже мирного
 NAME_MAX = 18
@@ -84,7 +87,7 @@ class Room:
     code: str
     players: list[Player] = field(default_factory=list)
     host_id: str | None = None
-    phase: str = "lobby"  # lobby | playing | voting | spy_guess | result
+    phase: str = "lobby"  # lobby | playing | voting | spy_guess | judging | result
     round_number: int = 0
     settings: dict[str, int] = field(default_factory=lambda: {"round_seconds": DEFAULT_ROUND_SECONDS})
     theme: dict[str, str] | None = None
@@ -101,6 +104,7 @@ class Room:
     result_reason: str = ""
     spy_guess: str | None = None
     spy_guess_correct: bool | None = None
+    judge_votes: dict[str, bool] = field(default_factory=dict)
     round_points: dict[str, int] = field(default_factory=dict)
     notice: str = ""
     updated_at: float = 0.0
@@ -258,7 +262,7 @@ class GameStore:
             now = self._now()
             room = self._get_room_locked(code)
             self._tick_locked(room, now)
-            if room.phase in ("playing", "voting", "spy_guess"):
+            if room.phase in ("playing", "voting", "spy_guess", "judging"):
                 raise GameError("Игра уже идёт — дождитесь конца раунда.", 409, "conflict")
             if any(p.name.casefold() == clean.casefold() for p in room.players):
                 raise GameError("Это имя уже занято в комнате — выбери другое.", 409, "name_taken")
@@ -420,9 +424,32 @@ class GameStore:
                 raise GameError(
                     f"Слишком длинное название — до {GUESS_MAX_LEN} символов.", 400, "bad_request",
                 )
-            theme = room.theme
-            correct = theme is not None and is_correct_guess(theme["id"], theme["name"], text)
-            self._resolve_guess_locked(room, text, correct, now)
+            room.spy_guess = text
+            room.spy_guess_correct = None
+            room.judge_votes = {}
+            room.phase = "judging"
+            room.phase_started_at = now
+            room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
+    def judge_guess(self, code: Any, player_id: Any, token: Any, correct: Any) -> dict[str, Any]:
+        """Мирный решает, угадал ли шпион тему: True — угадал, False — нет."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "judging":
+                raise GameError("Сейчас не время решать, угадал ли шпион.", 409, "conflict")
+            if player.id == room.spy_id:
+                raise GameError("Шпион не может судить сам себя — решают мирные.", 403, "forbidden")
+            if player.id not in room.participants:
+                raise GameError("Решать, угадал ли шпион, могут только мирные из этого раунда.", 403, "forbidden")
+            if not isinstance(correct, bool):
+                raise GameError("Голос должен быть true (угадал) или false (не угадал).", 400, "bad_request")
+            room.judge_votes[player.id] = correct
+            room.updated_at = now
+            self._maybe_resolve_judging_locked(room, now)
             return self._serialize_locked(room, player.id, now)
 
     def to_lobby(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
@@ -448,13 +475,14 @@ class GameStore:
             player = self._auth_locked(room, player_id, token)
             pid = player.id
             leaver_name = player.name
-            active = room.phase in ("playing", "voting", "spy_guess")
+            active = room.phase in ("playing", "voting", "spy_guess", "judging")
             was_spy = pid == room.spy_id if active else False
             was_participant = pid in room.participants
 
             # Убираем игрока из списков и голосов
             room.players = [p for p in room.players if p.id != pid]
             room.votes = {v: t for v, t in room.votes.items() if v != pid and t != pid}
+            room.judge_votes = {v: c for v, c in room.judge_votes.items() if v != pid}
             if pid in room.order:
                 idx = room.order.index(pid)
                 room.order.remove(pid)
@@ -474,6 +502,7 @@ class GameStore:
                 if was_spy:
                     self._finish_round_locked(
                         room, "civilians", f"Шпион ({leaver_name}) покинул игру — победа мирных!", now,
+                        guess_name=room.spy_guess, guess_correct=None,
                     )
                 elif len(room.players) < MIN_PLAYERS:
                     self._clear_round_locked(room)
@@ -481,6 +510,8 @@ class GameStore:
                     room.notice = f"Раунд отменён: игроков осталось меньше {MIN_PLAYERS}."
                 elif room.phase == "voting" and room.players and all(p.id in room.votes for p in room.players):
                     self._resolve_vote_locked(room, now)
+                elif room.phase == "judging":
+                    self._maybe_resolve_judging_locked(room, now)
                 elif room.phase == "playing" and not room.order:
                     room.order = [p.id for p in room.players]
                     room.turn_index = 0
@@ -611,6 +642,7 @@ class GameStore:
         room.result_reason = ""
         room.spy_guess = None
         room.spy_guess_correct = None
+        room.judge_votes = {}
         room.round_points = {}
 
     # ------------------------------------------------------------------ #
@@ -626,7 +658,10 @@ class GameStore:
                 self._resolve_vote_locked(room, now)
         elif room.phase == "spy_guess":
             if now - room.phase_started_at >= GUESS_SECONDS:
-                self._resolve_guess_locked(room, None, None, now)
+                self._resolve_guess_timeout_locked(room, now)
+        elif room.phase == "judging":
+            if now - room.phase_started_at >= JUDGE_SECONDS:
+                self._maybe_resolve_judging_locked(room, now, timed_out=True)
 
     def _begin_voting_locked(self, room: Room, now: float) -> None:
         room.phase = "voting"
@@ -664,26 +699,54 @@ class GameStore:
             room, "spy", f"Обвинили не того: {name} — не шпион. Шпион победил!", now,
         )
 
-    def _resolve_guess_locked(
-        self, room: Room, guess_text: str | None, correct: bool | None, now: float,
-    ) -> None:
-        if guess_text is not None and correct:
-            self._finish_round_locked(
-                room, "spy", "Шпион угадал тему — победа шпиона!", now,
-                guess_name=guess_text, guess_correct=True,
-            )
-            return
-        if guess_text is not None:
-            self._finish_round_locked(
-                room, "civilians",
-                f"Шпион назвал «{guess_text}», но это не та тема — победа мирных!",
-                now, guess_name=guess_text, guess_correct=False,
-            )
-            return
+    def _resolve_guess_timeout_locked(self, room: Room, now: float) -> None:
         self._finish_round_locked(
-            room, "civilians", "Шпион не успел угадать тему — победа мирных!", now,
+            room, "civilians", "Шпион не успел назвать тему — победа мирных!", now,
             guess_name=None, guess_correct=None,
         )
+
+    def _judge_ids_locked(self, room: Room) -> list[str]:
+        """Мирные этого раунда, которые решают, угадал ли шпион."""
+        return [
+            pid for pid in room.participants
+            if pid != room.spy_id and room.player(pid) is not None
+        ]
+
+    def _maybe_resolve_judging_locked(self, room: Room, now: float, timed_out: bool = False) -> None:
+        """Подвести вердикт мирных, если исход уже определён или вышло время.
+
+        Шпион побеждает, только если строго больше половины мирных (от числа
+        мирных в раунде) сказали «угадал». Как только большинство за или против
+        уже не отыграть, раунд завершается сразу. Таймаут без большинства —
+        победа мирных.
+        """
+        judges = self._judge_ids_locked(room)
+        total = len(judges)
+        yes = sum(1 for pid in judges if room.judge_votes.get(pid) is True)
+        no = sum(1 for pid in judges if room.judge_votes.get(pid) is False)
+        need_yes = total // 2 + 1  # строгое большинство всех мирных в раунде
+        need_no = (total + 1) // 2  # столько «не угадал» уже не отыграть
+        guess = room.spy_guess or ""
+        if total > 0 and yes >= need_yes:
+            self._finish_round_locked(
+                room, "spy",
+                f"Шпион назвал «{guess}» — мирные подтвердили: угадал! Победа шпиона!",
+                now, guess_name=room.spy_guess, guess_correct=True,
+            )
+            return
+        if total == 0 or no >= need_no:
+            self._finish_round_locked(
+                room, "civilians",
+                f"Шпион назвал «{guess}» — мирные решили: не угадал. Победа мирных!",
+                now, guess_name=room.spy_guess, guess_correct=False,
+            )
+            return
+        if timed_out:
+            self._finish_round_locked(
+                room, "civilians",
+                f"Шпион назвал «{guess}», но мирные не подтвердили догадку — победа мирных!",
+                now, guess_name=room.spy_guess, guess_correct=False,
+            )
 
     def _finish_round_locked(
         self, room: Room, winner: str, reason: str, now: float,
@@ -729,6 +792,8 @@ class GameStore:
             remaining_ms = int(max(0.0, VOTING_SECONDS - (now - room.phase_started_at)) * 1000)
         elif phase == "spy_guess":
             remaining_ms = int(max(0.0, GUESS_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "judging":
+            remaining_ms = int(max(0.0, JUDGE_SECONDS - (now - room.phase_started_at)) * 1000)
 
         out: dict[str, Any] = {
             "code": room.code,
@@ -757,6 +822,11 @@ class GameStore:
             "votes": [],
             "spy_guess": None,
             "spy_guess_correct": None,
+            "judge_total": 0,
+            "judge_yes_count": 0,
+            "judge_no_count": 0,
+            "judge_voted_ids": [],
+            "judge_votes": [],
             "round_points": [],
             "themes_left": len(self._available_themes_locked()),
             "themes_total": len(self._themes),
@@ -767,6 +837,7 @@ class GameStore:
             "is_host": bool(viewer and viewer.id == room.host_id),
             "role": None,
             "voted_for": None,
+            "judge_vote": None,
             "theme": None,
         }
 
@@ -780,9 +851,20 @@ class GameStore:
                 you["voted_for"] = room.votes.get(viewer.id)
         elif phase == "spy_guess":
             out["accused_id"] = room.accused_id
+        elif phase == "judging":
+            out["accused_id"] = room.accused_id
+            out["theme"] = dict(room.theme) if room.theme else None
+            out["spy_guess"] = room.spy_guess
+            judges = self._judge_ids_locked(room)
+            out["judge_total"] = len(judges)
+            out["judge_voted_ids"] = [pid for pid in judges if pid in room.judge_votes]
+            out["judge_yes_count"] = sum(1 for pid in judges if room.judge_votes.get(pid) is True)
+            out["judge_no_count"] = sum(1 for pid in judges if room.judge_votes.get(pid) is False)
+            if viewer and viewer.id in judges:
+                you["judge_vote"] = room.judge_votes.get(viewer.id)
 
         # Роль и тема — только для себя и только пока раунд не раскрыт.
-        if phase in ("playing", "voting", "spy_guess") and viewer:
+        if phase in ("playing", "voting", "spy_guess", "judging") and viewer:
             if viewer.id == room.spy_id:
                 you["role"] = "spy"
                 you["theme"] = None
@@ -808,6 +890,14 @@ class GameStore:
                         "target_id": target_id, "target_name": names[target_id],
                     })
             out["votes"] = votes_pub
+            out["judge_total"] = len([
+                pid for pid in room.participants if pid != room.spy_id and pid in id_set
+            ])
+            out["judge_votes"] = [
+                {"voter_id": pid, "voter_name": names[pid], "correct": bool(room.judge_votes[pid])}
+                for pid in room.participants
+                if pid in names and room.judge_votes.get(pid) is not None
+            ]
             out["round_points"] = [
                 {"id": pid, "points": room.round_points[pid]}
                 for pid in room.participants

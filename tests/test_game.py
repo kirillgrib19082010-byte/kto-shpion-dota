@@ -17,6 +17,7 @@ if ROOT not in sys.path:
 
 from game import (  # noqa: E402
     GUESS_SECONDS,
+    JUDGE_SECONDS,
     MIN_PLAYERS,
     NAME_MAX,
     ROUND_CHOICES,
@@ -29,13 +30,7 @@ from game import (  # noqa: E402
     Room,
     default_used_file,
 )
-from themes import (  # noqa: E402
-    CATEGORIES,
-    GUESS_ALIASES,
-    THEMES,
-    is_correct_guess,
-    normalize_guess,
-)
+from themes import CATEGORIES, THEMES  # noqa: E402
 
 WRONG_GUESS = "Заведомо неверная догадка"
 
@@ -121,7 +116,17 @@ def finish_round_civilians_win(store: GameStore, code: str, players: list[dict],
         raise AssertionError(f"Ожидалась фаза spy_guess, а сейчас {st['phase']}")
     if wrong_guess is None:
         wrong_guess = WRONG_GUESS
-    return store.guess_theme(code, spy["id"], spy["token"], wrong_guess)
+    st = store.guess_theme(code, spy["id"], spy["token"], wrong_guess)
+    if st["phase"] == "judging":
+        # Мирные судят догадку: первый же «не угадал» (или большинство) решает исход.
+        for civ in civs:
+            cur = store._rooms[code]
+            if cur.phase != "judging":
+                break
+            if cur.player(civ["id"]) is None:
+                continue
+            st = store.judge_guess(code, civ["id"], civ["token"], False)
+    return st
 
 
 class AuthPayloadTests(unittest.TestCase):
@@ -446,7 +451,21 @@ class VotingTests(unittest.TestCase):
             store.cast_vote(code, players[1]["id"], players[1]["token"], players[2]["id"])
         self.assertEqual(ctx.exception.code, "conflict")
 
-    def test_spy_accused_goes_to_guess_then_correct(self) -> None:
+    def _guess_phase(self, count: int = 3):
+        """Довести раунд до judging: мирные голосуют за шпиона, шпион называет тему."""
+        store, clock, code, players = self._voting(count)
+        room = store._rooms[code]
+        spy = next(p for p in players if p["id"] == room.spy_id)
+        civs = [p for p in players if p["id"] != room.spy_id]
+        for civ in civs:
+            store.cast_vote(code, civ["id"], civ["token"], spy["id"])
+        store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
+        self.assertEqual(store._rooms[code].phase, "spy_guess")
+        st = store.guess_theme(code, spy["id"], spy["token"], WRONG_GUESS)
+        self.assertEqual(st["phase"], "judging")
+        return store, clock, code, players, spy, civs
+
+    def test_spy_accused_goes_to_guess_then_civilian_judging(self) -> None:
         store, clock, code, players = self._voting(3)
         room = store._rooms[code]
         spy = next(p for p in players if p["id"] == room.spy_id)
@@ -485,20 +504,84 @@ class VotingTests(unittest.TestCase):
                 store.guess_theme(code, spy["id"], spy["token"], bad)
             self.assertEqual(ctx.exception.code, "bad_request", repr(bad))
 
-        # верная догадка засчитывается без учёта регистра и лишних пробелов
-        typed = "  " + room.theme["name"].lower() + "  "
+        # шпион называет тему текстом — сервер не решает сам, начинается суд мирных
+        typed = "  " + room.theme["name"] + "  "
+        guessed = " ".join(typed.split())  # пробелы по краям обрезаются, регистр сохраняется
         st = store.guess_theme(code, spy["id"], spy["token"], typed)
+        self.assertEqual(st["phase"], "judging")
+        self.assertEqual(st["accused_id"], spy["id"])
+        self.assertEqual(st["spy_guess"], guessed)
+        self.assertIsNone(st["spy_guess_correct"])
+        self.assertIsNone(st["winner"])
+        self.assertIsNone(st["spy_id"])
+        self.assertEqual(st["theme"]["id"], room.theme["id"])
+        self.assertEqual(st["theme"]["name"], room.theme["name"])
+        self.assertEqual(st["judge_total"], 2)
+        self.assertEqual(st["judge_voted_ids"], [])
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (0, 0))
+        self.assertEqual(st["judge_votes"], [])
+        self.assertEqual(st["you"]["role"], "spy")
+        self.assertIsNone(st["you"]["judge_vote"])
+        self.assertLessEqual(st["phase_remaining_ms"], JUDGE_SECONDS * 1000)
+        self.assertGreater(st["phase_remaining_ms"], (JUDGE_SECONDS - 1) * 1000)
+        # во время суда новый игрок не зайдёт
+        with self.assertRaises(GameError) as ctx:
+            store.join_room(code, "Late")
+        self.assertEqual(ctx.exception.code, "conflict")
+
+        civ0, civ1 = civs
+        for civ in civs:
+            st_civ = store.get_state(code, civ["id"], civ["token"])
+            self.assertEqual(st_civ["you"]["role"], "civilian")
+            self.assertIsNone(st_civ["you"]["judge_vote"])
+            self.assertEqual(st_civ["spy_guess"], guessed)
+            self.assertEqual(st_civ["theme"]["id"], room.theme["id"])
+            self.assertIsNone(st_civ["spy_id"])
+        # шпион не судит сам себя; повторная догадка уже не принимается
+        with self.assertRaises(GameError) as ctx:
+            store.judge_guess(code, spy["id"], spy["token"], True)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "forbidden"))
+        with self.assertRaises(GameError) as ctx:
+            store.guess_theme(code, spy["id"], spy["token"], "ещё раз")
+        self.assertEqual(ctx.exception.code, "conflict")
+        for bad in (None, 1, 0, "true", "yes", [], {}):
+            with self.assertRaises(GameError) as ctx:
+                store.judge_guess(code, civ0["id"], civ0["token"], bad)
+            self.assertEqual(ctx.exception.code, "bad_request", repr(bad))
+
+        # первый мирный говорит «угадал» — этого мало (нужны оба)
+        st = store.judge_guess(code, civ0["id"], civ0["token"], True)
+        self.assertEqual(st["phase"], "judging")
+        self.assertEqual(st["you"]["judge_vote"], True)
+        self.assertEqual(st["judge_voted_ids"], [civ0["id"]])
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (1, 0))
+        st_other = store.get_state(code, civ1["id"], civ1["token"])
+        self.assertIsNone(st_other["you"]["judge_vote"])
+        self.assertEqual((st_other["judge_yes_count"], st_other["judge_no_count"]), (1, 0))
+
+        # второй мирный подтверждает — строгое большинство, победа шпиона
+        st = store.judge_guess(code, civ1["id"], civ1["token"], True)
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "spy")
         self.assertEqual(st["spy_id"], spy["id"])
         self.assertEqual(st["spy_name"], spy["name"])
         self.assertEqual(st["theme"]["id"], room.theme["id"])
         self.assertEqual(st["theme"]["desc"], room.theme["desc"])
-        self.assertEqual(st["spy_guess"], room.theme["name"].lower())
+        self.assertEqual(st["spy_guess"], guessed)
         self.assertIs(st["spy_guess_correct"], True)
         self.assertEqual(st["accused_id"], spy["id"])
         self.assertEqual(len(st["votes"]), 3)
-        self.assertEqual(st["you"]["role"], "spy")
+        self.assertEqual(st["judge_total"], 2)
+        self.assertEqual(st["judge_votes"], [
+            {"voter_id": civ0["id"], "voter_name": civ0["name"], "correct": True},
+            {"voter_id": civ1["id"], "voter_name": civ1["name"], "correct": True},
+        ])
+        self.assertIn(guessed, st["result_reason"])
+        self.assertIn("угадал", st["result_reason"])
+        self.assertEqual(st["you"]["id"], civ1["id"])
+        self.assertEqual(st["you"]["role"], "civilian")
+        self.assertIsNone(st["you"]["judge_vote"])
+        self.assertEqual(store.get_state(code, spy["id"], spy["token"])["you"]["role"], "spy")
         scores = {p["id"]: p["score"] for p in st["players"]}
         self.assertEqual(scores[spy["id"]], 2)
         self.assertEqual(scores[civs[0]["id"]], 0)
@@ -508,27 +591,142 @@ class VotingTests(unittest.TestCase):
             self.assertIn("voter_name", voter)
             self.assertIn("target_name", voter)
 
-    def test_spy_accused_wrong_guess_civilians_win(self) -> None:
-        store, clock, code, players = self._voting(3)
-        room = store._rooms[code]
-        spy = next(p for p in players if p["id"] == room.spy_id)
-        civs = [p for p in players if p["id"] != room.spy_id]
-        store.cast_vote(code, civs[0]["id"], civs[0]["token"], spy["id"])
-        store.cast_vote(code, civs[1]["id"], civs[1]["token"], spy["id"])
-        store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
-        wrong = next(t for t in TEST_THEMES if t["id"] != room.theme["id"])
-        st = store.guess_theme(code, spy["id"], spy["token"], "  " + wrong["name"] + "  ")
+    def test_first_no_from_civilian_ends_judging_civilians_win(self) -> None:
+        store, clock, code, players, spy, civs = self._guess_phase(3)
+        civ0, civ1 = civs
+        st = store.judge_guess(code, civ0["id"], civ0["token"], False)
+        # одного «не угадал» из двух мирных уже достаточно — остальных не ждём
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
-        self.assertEqual(st["spy_guess"], wrong["name"])
+        self.assertEqual(st["spy_guess"], WRONG_GUESS)
         self.assertIs(st["spy_guess_correct"], False)
-        self.assertIn(wrong["name"], st["result_reason"])
-        self.assertEqual(st["theme"]["id"], room.theme["id"])
+        self.assertEqual(st["judge_total"], 2)
+        self.assertEqual(st["judge_votes"], [
+            {"voter_id": civ0["id"], "voter_name": civ0["name"], "correct": False},
+        ])
+        self.assertIn(WRONG_GUESS, st["result_reason"])
+        self.assertIn("не угадал", st["result_reason"])
+        self.assertEqual(st["theme"]["id"], store._rooms[code].theme["id"])
         scores = {p["id"]: p["score"] for p in st["players"]}
         self.assertEqual(scores[spy["id"]], 0)
-        self.assertEqual(scores[civs[0]["id"]], 1)
-        self.assertEqual(scores[civs[1]["id"]], 1)
-        self.assertEqual({r["id"]: r["points"] for r in st["round_points"]}, {civs[0]["id"]: 1, civs[1]["id"]: 1})
+        self.assertEqual(scores[civ0["id"]], 1)
+        self.assertEqual(scores[civ1["id"]], 1)
+        self.assertEqual(
+            {r["id"]: r["points"] for r in st["round_points"]},
+            {civ0["id"]: 1, civ1["id"]: 1},
+        )
+        with self.assertRaises(GameError) as ctx:
+            store.judge_guess(code, civ1["id"], civ1["token"], True)
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_judging_majority_and_changing_vote(self) -> None:
+        store, clock, code, players, spy, civs = self._guess_phase(5)  # 4 мирных: нужно 3 «угадал»
+        c0, c1, c2, c3 = civs
+        st = store.judge_guess(code, c0["id"], c0["token"], True)
+        self.assertEqual(st["phase"], "judging")
+        st = store.judge_guess(code, c1["id"], c1["token"], False)
+        self.assertEqual(st["phase"], "judging")
+        st = store.judge_guess(code, c2["id"], c2["token"], True)
+        self.assertEqual(st["phase"], "judging")  # 2 «за», 1 «против» — ещё не решено
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (2, 1))
+        self.assertEqual(st["judge_voted_ids"], [c0["id"], c1["id"], c2["id"]])
+        # передумал: «не угадал» → «угадал»; 3 из 4 — большинство уже не отыграть
+        st = store.judge_guess(code, c1["id"], c1["token"], True)
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "spy")
+        self.assertIs(st["spy_guess_correct"], True)
+        self.assertEqual(st["judge_total"], 4)
+        self.assertEqual(st["judge_votes"], [
+            {"voter_id": c0["id"], "voter_name": c0["name"], "correct": True},
+            {"voter_id": c1["id"], "voter_name": c1["name"], "correct": True},
+            {"voter_id": c2["id"], "voter_name": c2["name"], "correct": True},
+        ])
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores[spy["id"]], 2)
+        for civ in civs:
+            self.assertEqual(scores[civ["id"]], 0)
+
+    def test_judging_tie_gives_civilians_win(self) -> None:
+        store, clock, code, players, spy, civs = self._guess_phase(5)
+        c0, c1, c2, c3 = civs
+        store.judge_guess(code, c0["id"], c0["token"], True)
+        store.judge_guess(code, c1["id"], c1["token"], False)
+        st = store.judge_guess(code, c2["id"], c2["token"], True)
+        self.assertEqual(st["phase"], "judging")
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (2, 1))
+        # 2:2 — строгого большинства «угадал» нет, победа мирных
+        st = store.judge_guess(code, c3["id"], c3["token"], False)
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "civilians")
+        self.assertIs(st["spy_guess_correct"], False)
+        self.assertEqual([v["correct"] for v in st["judge_votes"]], [True, False, True, False])
+        self.assertEqual(st["judge_total"], 4)
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores[spy["id"]], 0)
+        for civ in civs:
+            self.assertEqual(scores[civ["id"]], 1)
+        self.assertEqual(sum(p["score"] for p in st["players"]), 4)
+
+    def test_judging_timeout_without_majority_civilians_win(self) -> None:
+        store, clock, code, players, spy, civs = self._guess_phase(5)
+        c0, c1, c2, c3 = civs
+        store.judge_guess(code, c0["id"], c0["token"], True)
+        store.judge_guess(code, c1["id"], c1["token"], False)
+        clock.advance(JUDGE_SECONDS - 1)
+        st = store.get_state(code, c2["id"], c2["token"])
+        self.assertEqual(st["phase"], "judging")
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (1, 1))
+        self.assertLessEqual(st["phase_remaining_ms"], 1000)
+        clock.advance(1)
+        st = store.get_state(code, spy["id"], spy["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "civilians")
+        self.assertIs(st["spy_guess_correct"], False)
+        self.assertIn(WRONG_GUESS, st["result_reason"])
+        self.assertIn("не подтвердили", st["result_reason"])
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores[spy["id"]], 0)
+        for civ in civs:
+            self.assertEqual(scores[civ["id"]], 1)
+        with self.assertRaises(GameError) as ctx:
+            store.judge_guess(code, c2["id"], c2["token"], True)
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_judging_after_civilian_leaves_recomputes_majority(self) -> None:
+        store, clock, code, players, spy, civs = self._guess_phase(5)
+        c0, c1, c2, c3 = civs  # c2 ещё не голосовал и уйдёт
+        store.judge_guess(code, c0["id"], c0["token"], True)
+        store.judge_guess(code, c1["id"], c1["token"], True)
+        st = store.judge_guess(code, c3["id"], c3["token"], False)
+        self.assertEqual(st["phase"], "judging")  # 2 «за» из 4 — пока не большинство
+        self.assertEqual((st["judge_yes_count"], st["judge_no_count"]), (2, 1))
+        self.assertIsNone(store.get_state(code, c2["id"], c2["token"])["you"]["judge_vote"])
+        res = store.leave_room(code, c2["id"], c2["token"])
+        self.assertEqual(res, {"left": True, "closed": False})
+        # осталось 3 мирных: 2 «за» — уже большинство, победа шпиона
+        st = store.get_state(code, c0["id"], c0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "spy")
+        self.assertIs(st["spy_guess_correct"], True)
+        self.assertEqual(st["judge_total"], 3)
+        self.assertEqual([v["voter_id"] for v in st["judge_votes"]], [c0["id"], c1["id"], c3["id"]])
+        self.assertEqual(st["host_id"], players[0]["id"])
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores[spy["id"]], 2)
+        self.assertEqual(sum(scores.values()), 2)
+
+    def test_spy_leaving_during_judging_preserves_guess_without_verdict(self) -> None:
+        store, clock, code, players, spy, civs = self._guess_phase(3)
+        res = store.leave_room(code, spy["id"], spy["token"])
+        self.assertEqual(res, {"left": True, "closed": False})
+        st = store.get_state(code, civs[0]["id"], civs[0]["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "civilians")
+        self.assertEqual(st["spy_guess"], WRONG_GUESS)
+        self.assertIsNone(st["spy_guess_correct"])
+        self.assertIn("покинул игру", st["result_reason"])
+        self.assertEqual(st["judge_votes"], [])
+        self.assertEqual([p["score"] for p in st["players"]], [1, 1])
 
     def test_spy_guess_timeout(self) -> None:
         store, clock, code, players = self._voting(3)
@@ -549,6 +747,9 @@ class VotingTests(unittest.TestCase):
         self.assertIn("не успел", st["result_reason"])
         with self.assertRaises(GameError) as ctx:
             store.guess_theme(code, spy["id"], spy["token"], room.theme["name"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.judge_guess(code, civs[0]["id"], civs[0]["token"], True)
         self.assertEqual(ctx.exception.code, "conflict")
 
     def test_civilian_accused_spy_wins(self) -> None:
@@ -703,6 +904,8 @@ class ResultAndScoresTests(unittest.TestCase):
         self.assertIsNone(st["theme"])
         self.assertIsNone(st["spy_guess"])
         self.assertIsNone(st["spy_guess_correct"])
+        self.assertEqual(st["judge_votes"], [])
+        self.assertEqual(st["judge_total"], 0)
         self.assertEqual(st["round_points"], [])
         self.assertEqual(st["votes"], [])
         self.assertEqual(st["notice"], "")
@@ -743,6 +946,7 @@ class ResultAndScoresTests(unittest.TestCase):
         self.assertIsNone(room.spy_guess)
         self.assertIsNone(room.spy_guess_correct)
         self.assertEqual(room.votes, {})
+        self.assertEqual(room.judge_votes, {})
 
 
 class LeaveTests(unittest.TestCase):
@@ -1078,12 +1282,16 @@ class DeckAndPersistenceTests(unittest.TestCase):
             st_civ = store.get_state(code, p["id"], p["token"])
             self.assertEqual(st_civ["you"]["role"], "civilian")
             self.assertEqual(st_civ["you"]["theme"], {"id": "b", "name": "Бета", "desc": "Два", "category": "places"})
-        # шпион называет тему вслепую: текстом, без списка
+        # шпион называет тему вслепую текстом — мирные судят: «Альфа» вместо «Бета» = не угадал
         store.begin_voting(code, players[0]["id"], players[0]["token"])
         for p in civs:
             store.cast_vote(code, p["id"], p["token"], spy["id"])
         store.cast_vote(code, spy["id"], spy["token"], civs[0]["id"])
         st = store.guess_theme(code, spy["id"], spy["token"], "Альфа")
+        self.assertEqual(st["phase"], "judging")
+        self.assertEqual(st["spy_guess"], "Альфа")
+        self.assertEqual(st["theme"]["name"], "Бета")
+        st = store.judge_guess(code, civs[1]["id"], civs[1]["token"], False)
         self.assertEqual(st["phase"], "result")
         self.assertEqual(st["winner"], "civilians")
         self.assertEqual(st["spy_guess"], "Альфа")
@@ -1095,43 +1303,6 @@ class DeckAndPersistenceTests(unittest.TestCase):
         with self.assertRaises(GameError) as ctx:
             store.start_round(code, players[0]["id"], players[0]["token"])
         self.assertEqual(ctx.exception.code, "no_themes")
-
-
-class GuessMatchingTests(unittest.TestCase):
-    def test_normalize_guess(self) -> None:
-        self.assertEqual(normalize_guess("  Пудж!  "), "пудж")
-        self.assertEqual(normalize_guess("«Мьёльнир»"), "мьельнир")
-        self.assertEqual(normalize_guess("Faceless_Void"), "faceless void")
-        self.assertEqual(normalize_guess("Анти-Маг"), "анти маг")
-        self.assertEqual(normalize_guess("   \t\n "), "")
-
-    def test_guess_accepts_name_case_english_id_and_aliases(self) -> None:
-        self.assertTrue(is_correct_guess("pudge", "Пудж", "пудж"))
-        self.assertTrue(is_correct_guess("pudge", "Пудж", "  ПУДЖ! "))
-        self.assertTrue(is_correct_guess("pudge", "Пудж", "Pudge"))
-        self.assertTrue(is_correct_guess("faceless_void", "Фейслесс Войд", "faceless void"))
-        self.assertTrue(is_correct_guess("queen_of_pain", "Куин оф Пейн", "Квин оф Пейн"))
-        self.assertTrue(is_correct_guess("io", "Ио", "Висп"))
-        self.assertTrue(is_correct_guess("outworld_destroyer", "Аутворлд Дестроер", "ОД"))
-        self.assertFalse(is_correct_guess("pudge", "Пудж", "Акс"))
-        self.assertFalse(is_correct_guess("pudge", "Пудж", "Не та тема"))
-        self.assertFalse(is_correct_guess("pudge", "Пудж", "   "))
-        self.assertFalse(is_correct_guess("pudge", "Пудж", "пудж и еще что-то"))
-
-    def test_every_theme_name_is_accepted_for_itself(self) -> None:
-        for theme in THEMES:
-            self.assertTrue(
-                is_correct_guess(theme["id"], theme["name"], theme["name"]),
-                theme["id"],
-            )
-        for tid, aliases in GUESS_ALIASES.items():
-            theme = next(t for t in THEMES if t["id"] == tid)
-            for alias in aliases:
-                self.assertTrue(is_correct_guess(tid, theme["name"], alias), (tid, alias))
-
-    def test_alias_keys_exist_in_deck(self) -> None:
-        ids = {t["id"] for t in THEMES}
-        self.assertTrue(set(GUESS_ALIASES) <= ids)
 
 
 class MiscTests(unittest.TestCase):
