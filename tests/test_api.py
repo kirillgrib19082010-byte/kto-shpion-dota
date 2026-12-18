@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from game import APP_NAME, GameStore  # noqa: E402
+from game import APP_NAME, VERSION, GameStore  # noqa: E402
 from server import make_server  # noqa: E402
 from themes import THEMES  # noqa: E402
 
@@ -90,7 +90,7 @@ class StaticAndHeadersTests(ApiTestBase):
         status, headers, payload = self.call("GET", "/")
         self.assertEqual(status, 200)
         html = payload.decode("utf-8")
-        self.assertIn("Кто шпион? — Dota 2 edition", html)
+        self.assertIn("Кто шпион? · Два факта и ложь — Dota 2 edition", html)
         self.assertIn("/static/style.css", html)
         self.assertIn("/static/app.js", html)
         self.assertIn('id="modal"', html)
@@ -156,8 +156,10 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
         self.assertEqual(data["app"], APP_NAME)
+        self.assertEqual(data["version"], VERSION)
         self.assertEqual(data["port"], self.port)
         self.assertIsInstance(data["lan_urls"], list)
+        self.assertEqual([m["id"] for m in data["modes"]], ["spy", "facts"])
         self.assertNotIn("locations", data)
         # публичного списка тем нет: только счётчики
         self.assertNotIn("themes", data)
@@ -182,6 +184,13 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertIn("/api/guess", js)
         self.assertIn("/api/judge", js)
         self.assertIn('data-action="judge"', js)
+        for marker in (
+            "/api/mode", "/api/facts", "/api/lie", "/api/facts-next",
+            'data-action="mode"', 'data-action="facts-submit"', 'data-action="lie"',
+            'data-action="facts-next"', "renderFactsWriting", "renderFactsGuessing",
+            "renderFactsReveal", "renderFactsResult", "renderLobby",
+        ):
+            self.assertIn(marker, js, marker)
         self.assertIsNone(re.search(r"info\.themes(?!_)", js))
         self.assertNotIn("info.categories", js)
         self.assertNotIn("state.themes", js)
@@ -603,6 +612,289 @@ class FullFlowTests(ApiTestBase):
         status, data = self.post("/api/leave", host, token="bad")
         self.assertEqual(status, 403)
         self.assertEqual(data["code"], "session_lost")
+
+
+class FactsApiTests(ApiTestBase):
+    def _room(self, count: int = 3):
+        host = self.create("FactsHost")
+        code = host["code"]
+        players = [host]
+        for i in range(1, count):
+            players.append(self.join(code, f"Facts{i}"))
+        return code, players
+
+    def test_mode_route_permissions_and_validation(self) -> None:
+        code, players = self._room()
+        host, guest = players[0], players[1]
+        status, data = self.post("/api/mode", guest, mode="facts")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        for bad in ({}, {"mode": ""}, {"mode": "FACTS"}, {"mode": None}, {"mode": 1}, {"mode": ["facts"]}):
+            status, data = self.post("/api/mode", host, **bad)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), bad)
+        status, data = self.post("/api/mode", host, mode="facts")
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["mode"], "facts")
+        self.assertEqual(st["mode_label"], "Два факта и ложь")
+        self.assertEqual(st["phase"], "lobby")
+        # гость видит выбранную игру, но не может её сменить
+        status, data = self.get_state(guest, code)
+        self.assertEqual(data["state"]["mode"], "facts")
+        status, data = self.post("/api/mode", guest, mode="spy")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        # переключение на шпиона в лобби работает
+        status, data = self.post("/api/mode", host, mode="spy")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["state"]["mode"], "spy")
+        self.assertEqual(data["state"]["phase"], "lobby")
+
+    def test_facts_flow_over_http(self) -> None:
+        code, players = self._room(4)
+        host, p1, p2, p3 = players
+        status, data = self.post("/api/mode", host, mode="facts")
+        self.assertEqual(status, 200)
+
+        # в лобби слать факты рано
+        status, data = self.post("/api/facts", host, claims=["a", "b", "c"], lie=0)
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "facts_writing")
+        self.assertEqual(st["facts_total"], 4)
+        self.assertEqual(st["fact_constraints"]["count"], 3)
+
+        # валидация фактов
+        bad_bodies = [
+            {},
+            {"claims": ["a", "b"], "lie": 0},
+            {"claims": ["a", "b", "c"], "lie": 3},
+            {"claims": ["a", "b", "c"], "lie": -1},
+            {"claims": ["a", "b", "c"], "lie": "0"},
+            {"claims": ["a", "b", "c"], "lie": True},
+            {"claims": ["a", "b", "c"]},
+            {"claims": ["a", "", "c"], "lie": 0},
+            {"claims": ["a", "a", "c"], "lie": 0},
+            {"claims": ["a", "b", "c" * 121], "lie": 0},
+            {"claims": "abc", "lie": 0},
+        ]
+        for body in bad_bodies:
+            status, data = self.post("/api/facts", host, **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), body)
+
+        lies = {host["player_id"]: 0, p1["player_id"]: 1, p2["player_id"]: 2, p3["player_id"]: 0}
+        claims = {p["player_id"]: [f"{p['name']}: 1", f"{p['name']}: 2", f"{p['name']}: 3"] for p in players}
+        for i, p in enumerate(players):
+            status, data = self.post("/api/facts", p, claims=claims[p["player_id"]], lie=lies[p["player_id"]])
+            self.assertEqual(status, 200, data)
+            st = data["state"]
+            if i < len(players) - 1:
+                self.assertEqual(st["you"]["facts"], {"claims": claims[p["player_id"]], "lie": lies[p["player_id"]]})
+                self.assertEqual(st["phase"], "facts_writing")
+                self.assertEqual(st["facts_submitted_count"], i + 1)
+                self.assertEqual(st["facts_submitted_ids"], [players[k]["player_id"] for k in range(i + 1)])
+            else:
+                self.assertEqual(st["phase"], "facts_guessing")
+                self.assertEqual(st["facts_submitted_count"], 0)
+                self.assertIsNone(st["you"]["facts"])
+
+        # порядок авторов случайный: дальше идём по фактическому ходу игры
+        status, data = self.get_state(host, code)
+        st = data["state"]
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_total"], 3)
+        self.assertEqual(st["fact_authors_total"], 4)
+        self.assertEqual(st["fact_number"], 1)
+        self.assertIsNone(st["fact_lie"])
+        self.assertEqual(st["fact_guesses"], [])
+        self.assertIsNone(st["you"]["facts"])
+
+        expected = {p["player_id"]: 0 for p in players}
+        order_seen: list[str] = []
+        for turn in range(1, 5):
+            status, data = self.get_state(host, code)
+            self.assertEqual(status, 200)
+            st = data["state"]
+            self.assertEqual(st["phase"], "facts_guessing", turn)
+            self.assertEqual(st["fact_number"], turn)
+            self.assertEqual(st["fact_authors_total"], 4)
+            self.assertEqual(st["fact_total"], 3)
+            author_id = st["fact_author_id"]
+            self.assertIn(author_id, lies)
+            self.assertNotIn(author_id, order_seen)
+            order_seen.append(author_id)
+            lie = lies[author_id]
+            self.assertEqual(st["fact_claims"], claims[author_id])
+            self.assertIsNone(st["fact_lie"])  # ложь не раскрыта до разоблачения
+            author = next(p for p in players if p["player_id"] == author_id)
+            guessers = [p for p in players if p["player_id"] != author_id]
+
+            # приватность: автор видит свою ложь, остальные — нет
+            status, data = self.get_state(author, code)
+            self.assertEqual(data["state"]["you"]["fact_lie"], lie)
+            self.assertIsNone(data["state"]["you"]["fact_guess"])
+            for g in guessers:
+                status, data = self.get_state(g, code)
+                gst = data["state"]
+                self.assertIsNone(gst["you"]["fact_lie"])
+                self.assertIsNone(gst["fact_lie"])
+                self.assertIsNone(gst["you"]["fact_guess"])
+                raw = json.dumps(gst, ensure_ascii=False)
+                self.assertNotIn('"fact_lie": %d' % lie, raw)
+
+            if turn == 1:
+                # автор не может угадывать сам; кривые данные — 400; чужой токен — 403
+                status, data = self.post("/api/lie", author, index=0)
+                self.assertEqual((status, data.get("code")), (403, "forbidden"))
+                for bad in ({}, {"index": -1}, {"index": 3}, {"index": "1"}, {"index": True}):
+                    status, data = self.post("/api/lie", guessers[0], **bad)
+                    self.assertEqual((status, data.get("code")), (400, "bad_request"), bad)
+                status, data = self.post("/api/lie", guessers[0], token="nope", index=0)
+                self.assertEqual((status, data.get("code")), (403, "session_lost"))
+                # /api/facts-next только для хоста и только в фазе разоблачения
+                non_host = next(g for g in guessers if g["player_id"] != host["player_id"])
+                status, data = self.post("/api/facts-next", non_host)
+                self.assertEqual((status, data.get("code")), (403, "forbidden"))
+                status, data = self.post("/api/facts-next", host)
+                self.assertEqual((status, data.get("code")), (409, "conflict"))
+
+            # Стратегия для детерминированных очков:
+            # p2 ошибается, когда угадывает; когда автор p2 — ошибаются host и p1.
+            def is_wrong(guessers_list, g) -> bool:
+                if author_id == p2["player_id"]:
+                    return g["player_id"] in (host["player_id"], p1["player_id"])
+                return g["player_id"] == p2["player_id"]
+
+            turn_points: dict[str, int] = {}
+            for gi, g in enumerate(guessers):
+                wrong = is_wrong(guessers, g)
+                idx = (lie + 1) % 3 if wrong else lie
+                status, data = self.post("/api/lie", g, index=idx)
+                self.assertEqual(status, 200, data)
+                gst = data["state"]
+                self.assertEqual(gst["you"]["fact_guess"], idx)
+                if wrong:
+                    turn_points[author_id] = turn_points.get(author_id, 0) + 1
+                else:
+                    turn_points[g["player_id"]] = turn_points.get(g["player_id"], 0) + 1
+                if gi < len(guessers) - 1:
+                    self.assertEqual(gst["phase"], "facts_guessing")
+                    self.assertEqual(gst["fact_guessed_count"], gi + 1)
+                    self.assertIsNone(gst["fact_lie"])
+                else:
+                    self.assertEqual(gst["phase"], "facts_reveal")
+            st = gst
+            self.assertEqual(st["fact_lie"], lie)
+            self.assertEqual(st["fact_guessed_count"], 3)
+            self.assertEqual(st["fact_total"], 3)
+            guesses_expected = []
+            for g in guessers:
+                wrong = is_wrong(guessers, g)
+                guesses_expected.append({
+                    "voter_id": g["player_id"], "voter_name": g["name"],
+                    "guess": (lie + 1) % 3 if wrong else lie, "correct": not wrong,
+                })
+
+            def guess_key(x):
+                return (x["voter_id"], x["guess"], x["correct"])
+
+            self.assertEqual(sorted(st["fact_guesses"], key=guess_key), sorted(guesses_expected, key=guess_key))
+            self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, turn_points)
+            for pid, pts in turn_points.items():
+                expected[pid] += pts
+            self.assertEqual({x["id"]: x["score"] for x in st["players"]}, expected)
+            # во время разоблачения ложь видна всем
+            status, data = self.get_state(guessers[0], code)
+            self.assertEqual(data["state"]["fact_lie"], lie)
+            self.assertIsNone(data["state"]["you"]["fact_lie"])
+            # угадывать после разоблачения нельзя
+            status, data = self.post("/api/lie", guessers[0], index=0)
+            self.assertEqual((status, data.get("code")), (409, "conflict"))
+            # хост открывает следующую карточку (после последней — итоги)
+            status, data = self.post("/api/facts-next", host)
+            self.assertEqual(status, 200, data)
+
+        st = data["state"]
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(sorted(order_seen), sorted(lies))
+        self.assertEqual({x["id"]: x["points"] for x in st["round_points"]}, expected)
+        self.assertEqual({host["name"]: 3, p1["name"]: 3, p2["name"]: 2, p3["name"]: 4},
+                         {p["name"]: expected[p["player_id"]] for p in players})
+        self.assertEqual(st["facts_winner_id"], p3["player_id"])
+        self.assertEqual(st["winner"], p3["player_id"])
+        self.assertEqual(st["result_reason"], f"Победил {p3['name']}: 4 очка за игру!")
+        self.assertEqual([x["author_id"] for x in st["facts_summary"]], order_seen)
+        self.assertEqual([x["lie"] for x in st["facts_summary"]], [lies[a] for a in order_seen])
+        for card in st["facts_summary"]:
+            self.assertEqual(card["claims"], claims[card["author_id"]])
+            self.assertEqual(len(card["guesses"]), 3)
+        self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["theme"])
+        self.assertEqual(st["votes"], [])
+        self.assertEqual(st["judge_votes"], [])
+        # после итогов next_fact уже нельзя
+        status, data = self.post("/api/facts-next", host)
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        # из итогов — в лобби, режим сохраняется, очки остаются
+        status, data = self.post("/api/to-lobby", host)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["phase"], "lobby")
+        self.assertEqual(data["state"]["mode"], "facts")
+        self.assertEqual({p["name"]: p["score"] for p in data["state"]["players"]},
+                         {host["name"]: 3, p1["name"]: 3, p2["name"]: 2, p3["name"]: 4})
+        # переключаемся обратно на шпиона и запускаем обычный раунд
+        status, data = self.post("/api/mode", host, mode="spy")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["state"]["mode"], "spy")
+        self.assertEqual([p["score"] for p in data["state"]["players"]], [0, 0, 0, 0])
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["phase"], "playing")
+        self.assertIsNone(data["state"]["fact_author_id"])
+        self.assertEqual(data["state"]["fact_claims"], [])
+
+    def test_facts_routes_conflict_in_spy_mode(self) -> None:
+        code, players = self._room()
+        host, guest = players[0], players[1]
+        status, data = self.post("/api/start", host)
+        self.assertEqual(data["state"]["phase"], "playing")
+        checks = [
+            ("/api/facts", {"claims": ["a", "b", "c"], "lie": 0}),
+            ("/api/lie", {"index": 0}),
+            ("/api/facts-next", {}),
+            ("/api/mode", {"mode": "facts"}),
+        ]
+        for path, extra in checks:
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        status, data = self.post("/api/judge", guest, correct=True)
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        status, data = self.post("/api/guess", guest, guess="Пудж")
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+
+    def test_facts_validation_errors_over_http(self) -> None:
+        code, players = self._room()
+        host = players[0]
+        self.post("/api/mode", host, mode="facts")
+        self.post("/api/start", host)
+        # пустой список, лишние элементы, null, не-строка
+        bad_claims = [
+            {"claims": [], "lie": 0},
+            {"claims": ["a", "b", "c", "d"], "lie": 0},
+            {"claims": ["a", "b", None], "lie": 0},
+            {"claims": ["a", 1, "c"], "lie": 0},
+            {"claims": ["a", "b", "c"], "lie": None},
+        ]
+        for body in bad_claims:
+            status, data = self.post("/api/facts", host, **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), body)
+        # после старта /api/start повторно нельзя
+        status, data = self.post("/api/start", host)
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        # новый игрок в разгар игры не войдёт
+        status, data = self.json_call("POST", "/api/join", {"room": code, "name": "Late"})
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
 
 
 class PortEnvTests(unittest.TestCase):

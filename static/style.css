@@ -592,6 +592,116 @@ body {
 .result-actions .btn.secondary { flex: 0 1 auto; }
 
 /* ------------------------------------------------------------------ */
+/*  «Два факта и ложь»                                                 */
+/* ------------------------------------------------------------------ */
+.seg-mode .seg-btn { flex: 1 1 140px; min-width: 128px; }
+.player-item.is-fact-author { border-color: rgba(232, 182, 90, .5); background: rgba(232, 182, 90, .07); box-shadow: inset 3px 0 0 var(--gold); }
+.fact-mark { color: var(--gold); font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; white-space: nowrap; }
+
+.facts-form-card { padding: 22px; }
+.facts-form-card h2 { margin: 4px 0 8px; font-size: clamp(22px, 4.5vw, 30px); line-height: 1.15; }
+.facts-form-card .vote-progress { margin: 14px 0; }
+.fact-row {
+  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+  padding: 10px; margin-bottom: 10px; border-radius: 14px;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, .02);
+  transition: border-color .15s ease, background .15s ease;
+}
+.fact-row.is-lie { border-color: rgba(255, 107, 94, .45); background: rgba(255, 107, 94, .06); }
+.fact-row .input { height: 46px; font-weight: 600; }
+.fact-num {
+  width: 30px; height: 30px; border-radius: 9px; flex: none; display: grid; place-items: center;
+  background: rgba(232, 182, 90, .1); border: 1px solid rgba(232, 182, 90, .3);
+  color: var(--gold); font-weight: 800; font-size: 13px;
+}
+.lie-toggle {
+  position: relative; display: inline-flex; align-items: center; gap: 7px; height: 42px; padding: 0 11px;
+  border-radius: 11px; border: 1px solid var(--line); background: rgba(255, 255, 255, .03);
+  color: var(--muted); font-size: 12.5px; font-weight: 800; cursor: pointer; user-select: none; white-space: nowrap;
+  transition: border-color .15s ease, background .15s ease, color .15s ease;
+}
+.lie-toggle input { position: absolute; opacity: 0; pointer-events: none; }
+.lie-toggle:hover { border-color: rgba(255, 107, 94, .4); color: var(--text); }
+.lie-toggle:focus-within { outline: 2px solid var(--gold); outline-offset: 2px; }
+.lie-toggle.selected { border-color: rgba(255, 107, 94, .65); background: rgba(255, 107, 94, .14); color: #ffc2bb; }
+.lie-box {
+  width: 18px; height: 18px; border-radius: 6px; display: grid; place-items: center;
+  border: 1px solid var(--line-strong); background: rgba(5, 8, 10, .5);
+  font-size: 11px; font-weight: 900; color: #fff;
+}
+.lie-toggle.selected .lie-box { background: var(--dire); border-color: var(--dire); }
+.facts-form-card .btn.primary { margin-top: 4px; }
+.facts-form-card .error { min-height: 1.2em; margin: 8px 0 0; }
+.facts-form-card .error:empty { display: none; }
+.facts-saved { margin-top: 8px; color: #a8ea8c; }
+
+.facts-author-line { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.facts-author-line .avatar { width: 44px; height: 44px; font-size: 17px; }
+.facts-author-name { flex: 1; min-width: 0; }
+.facts-author-name h2 { margin: 2px 0 0; overflow-wrap: anywhere; }
+.facts-author-line .vote-time { margin-left: auto; }
+.claim-list { display: flex; flex-direction: column; gap: 10px; margin: 16px 0 0; }
+.claim-item {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px;
+  border-radius: 14px; border: 1px solid var(--line); background: rgba(255, 255, 255, .025);
+  color: var(--text); font: inherit; text-align: left; min-width: 0;
+}
+.claim-item.static { cursor: default; }
+.claim-item.selectable { cursor: pointer; transition: border-color .15s ease, background .15s ease, transform .12s ease; }
+.claim-item.selectable:hover:not(:disabled) { border-color: rgba(232, 182, 90, .55); background: rgba(232, 182, 90, .07); transform: translateY(-1px); }
+.claim-item.selectable.selected { border-color: rgba(232, 182, 90, .7); background: rgba(232, 182, 90, .13); box-shadow: inset 0 0 0 1px rgba(232, 182, 90, .28); }
+.claim-item.selectable:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.claim-item.selectable:disabled { opacity: .7; cursor: default; }
+.claim-item .fact-num { align-self: flex-start; margin-top: 1px; }
+.claim-text { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.claim-body { flex: 1; min-width: 0; }
+.claim-tag {
+  flex: none; align-self: flex-start; font-size: 10.5px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase;
+  padding: 4px 8px; border-radius: 7px; white-space: nowrap; border: 1px solid transparent;
+}
+.claim-tag.lie { background: rgba(255, 107, 94, .15); color: #ffb0a8; border-color: rgba(255, 107, 94, .4); }
+.claim-tag.truth { background: rgba(126, 217, 87, .12); color: #a8ea8c; border-color: rgba(126, 217, 87, .3); }
+.claim-mark { flex: none; align-self: center; font-size: 11.5px; font-weight: 800; color: var(--muted); white-space: nowrap; }
+.claim-item.selected .claim-mark { color: var(--gold); }
+.claim-item.is-lie { border-color: rgba(255, 107, 94, .45); background: rgba(255, 107, 94, .07); }
+.claim-item.is-lie .claim-text { color: #ffe1de; }
+.claim-item.is-truth { border-color: rgba(126, 217, 87, .28); background: rgba(126, 217, 87, .05); }
+.claim-picks { margin-top: 8px; }
+.claim-none { font-size: 12px; color: var(--muted-2); margin-top: 6px; }
+.facts-progress { margin: 16px 0 4px; }
+.claim-missed { margin-top: 12px; }
+.turn-points { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.turn-points-label { display: block; font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); font-weight: 800; margin-bottom: 8px; }
+.point-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 8px;
+  background: var(--gold-soft); border: 1px solid rgba(232, 182, 90, .35); color: #f3d79c; font-size: 12.5px; font-weight: 700;
+}
+.point-chip b { color: var(--gold); font-size: 14px; }
+.facts-next-row { margin-top: 14px; }
+
+.result-hero.facts { border-color: rgba(232, 182, 90, .45); background: radial-gradient(circle at 50% 0%, rgba(232, 182, 90, .2), rgba(22, 18, 12, .86) 65%); }
+.result-hero.facts h1 { color: #f6d58f; text-shadow: 0 0 34px rgba(232, 182, 90, .3); }
+.result-hero.neutral { border-color: var(--line-strong); background: radial-gradient(circle at 50% 0%, rgba(255, 255, 255, .08), rgba(16, 21, 25, .86) 65%); }
+.result-hero.neutral h1 { color: var(--text); }
+.score-item.is-winner { border-color: rgba(232, 182, 90, .5); background: rgba(232, 182, 90, .08); }
+.winner-tag {
+  font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em; padding: 2px 6px;
+  border-radius: 6px; font-weight: 800; white-space: nowrap;
+  background: rgba(232, 182, 90, .16); color: #f3d79c; border: 1px solid rgba(232, 182, 90, .4);
+}
+.facts-summary-card { display: flex; flex-direction: column; gap: 4px; }
+.summary-card { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.summary-card:last-child { border-bottom: none; padding-bottom: 2px; }
+.summary-author { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.summary-author .fact-num { width: 24px; height: 24px; font-size: 11.5px; border-radius: 7px; }
+.summary-author .player-name { font-size: 14px; }
+.claim-list.compact { margin: 0; gap: 6px; }
+.claim-item.compact { padding: 8px 10px; gap: 8px; border-radius: 11px; }
+.claim-item.compact .fact-num { width: 22px; height: 22px; font-size: 11px; border-radius: 7px; }
+.claim-item.compact .claim-text { font-size: 13px; font-weight: 500; }
+.claim-picks-inline { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.35; overflow-wrap: anywhere; }
+
+/* ------------------------------------------------------------------ */
 /*  Модальные окна, тост, офлайн-плашка                                */
 /* ------------------------------------------------------------------ */
 .modal { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; }
@@ -669,6 +779,13 @@ body {
   .share-link { flex-wrap: wrap; }
   .share-link .btn { width: 100%; }
   .code-input { flex-basis: 104px; width: 104px; }
+  .fact-row { grid-template-columns: 30px minmax(0, 1fr); gap: 8px; padding: 8px; }
+  .fact-row .lie-toggle { grid-column: 1 / -1; justify-self: start; height: 38px; }
+  .claim-item { flex-wrap: wrap; padding: 12px; gap: 8px; }
+  .claim-item.selectable .claim-mark { flex-basis: 100%; padding-left: 38px; }
+  .claim-item.compact { flex-wrap: nowrap; }
+  .claim-item.compact .claim-tag { align-self: center; }
+  .facts-author-line { gap: 10px; }
 }
 @media (max-width: 420px) {
   .game-head-right { margin-left: 0; width: 100%; }

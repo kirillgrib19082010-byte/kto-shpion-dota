@@ -16,9 +16,14 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from game import (  # noqa: E402
+    FACT_GUESS_SECONDS,
+    FACT_MAX_LEN,
+    FACT_REVEAL_SECONDS,
+    FACT_WRITE_SECONDS,
     GUESS_SECONDS,
     JUDGE_SECONDS,
     MIN_PLAYERS,
+    MODES,
     NAME_MAX,
     ROUND_CHOICES,
     SPY_FIRST_SPEAKER_WEIGHT,
@@ -1320,6 +1325,694 @@ class MiscTests(unittest.TestCase):
         with self.assertRaises(GameError) as ctx:
             store.get_state(old["code"], old["player_id"], old["token"])
         self.assertEqual(ctx.exception.code, "room_not_found")
+
+
+def start_facts(store: GameStore, code: str, players: list[dict], *, switch_mode: bool = True) -> dict:
+    """Переключает комнату в «Два факта и ложь» и запускает игру."""
+    if switch_mode:
+        store.set_mode(code, players[0]["id"], players[0]["token"], "facts")
+    return store.start_round(code, players[0]["id"], players[0]["token"])
+
+
+def claims_for(name: str, tag: str = "") -> list[str]:
+    """Три нейтральных утверждения: по тексту не понять, какое из них ложь."""
+    suffix = f" ({tag})" if tag else ""
+    return [f"{name}: утверждение 1{suffix}", f"{name}: утверждение 2{suffix}", f"{name}: утверждение 3{suffix}"]
+
+
+def submit_all_facts(store: GameStore, code: str, players: list[dict], lies: list[int] | None = None) -> dict:
+    """Все игроки отправляют по три утверждения; ложь — по индексу из lies (по умолчанию i % 3)."""
+    st = store.get_state(code, players[0]["id"], players[0]["token"])
+    for i, p in enumerate(players):
+        lie = lies[i] if lies else i % 3
+        st = store.submit_facts(code, p["id"], p["token"], claims_for(p["name"]), lie)
+    return st
+
+
+class FactsModeTests(unittest.TestCase):
+    def _facts_room(self, count: int = 3, seed: int = 7):
+        # ScriptedRng.shuffle ничего не делает — порядок авторов совпадает с порядком входа.
+        store, clock = make_store(rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0))
+        code, players = make_room(store, count)
+        start_facts(store, code, players)
+        return store, clock, code, players
+
+    # ------------------------------------------------------------------ #
+    #  Выбор игры в лобби                                                 #
+    # ------------------------------------------------------------------ #
+
+    def test_modes_constant_and_default(self) -> None:
+        self.assertEqual(MODES, ("spy", "facts"))
+        store, _ = make_store()
+        code, players = make_room(store, 3)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["mode"], "spy")
+        self.assertEqual(st["mode_label"], "Кто шпион?")
+        # поля «Двух фактов» в режиме шпиона пустые и не раскрывают ничего лишнего
+        self.assertEqual(st["fact_claims"], [])
+        self.assertIsNone(st["fact_author_id"])
+        self.assertIsNone(st["fact_lie"])
+        self.assertIsNone(st["you"]["facts"])
+        self.assertEqual(st["facts_summary"], [])
+
+    def test_set_mode_only_host_and_only_lobby(self) -> None:
+        store, _ = make_store()
+        code, players = make_room(store, 3)
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, players[1]["id"], players[1]["token"], "facts")
+        self.assertEqual(ctx.exception.code, "forbidden")
+        for bad in ("", "FACTS", None, 42, ["facts"], "spies"):
+            with self.assertRaises(GameError) as ctx:
+                store.set_mode(code, players[0]["id"], players[0]["token"], bad)
+            self.assertEqual(ctx.exception.code, "bad_request", bad)
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "facts")
+        self.assertEqual(st["mode"], "facts")
+        self.assertEqual(st["mode_label"], "Два факта и ложь")
+        self.assertEqual(st["phase"], "lobby")
+        # та же игра повторно — без сброса очков
+        room = store._rooms[code]
+        room.players[0].score = 5
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "facts")
+        self.assertEqual(st["players"][0]["score"], 5)
+        # смена игры сбрасывает очки
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "spy")
+        self.assertEqual(st["mode"], "spy")
+        self.assertEqual(st["players"][0]["score"], 0)
+        self.assertEqual(room.round_number, 0)
+        # в разгар игры режим не поменять
+        start_facts(store, code, players)
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, players[0]["id"], players[0]["token"], "spy")
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    # ------------------------------------------------------------------ #
+    #  Старт и написание фактов                                           #
+    # ------------------------------------------------------------------ #
+
+    def test_facts_start_requires_host_and_players(self) -> None:
+        store, _ = make_store()
+        code, players = make_room(store, 2)
+        store.set_mode(code, players[0]["id"], players[0]["token"], "facts")
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(ctx.exception.code, "not_enough_players")
+        code2, players2 = make_room(store, 3, prefix="Q")
+        store.set_mode(code2, players2[0]["id"], players2[0]["token"], "facts")
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code2, players2[1]["id"], players2[1]["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.start_round(code2, players2[0]["id"], players2[0]["token"])
+        self.assertEqual(st["phase"], "facts_writing")
+        self.assertEqual(st["round_number"], 1)
+        self.assertEqual(st["facts_total"], 3)
+        self.assertEqual(st["facts_submitted_count"], 0)
+        self.assertEqual(st["facts_submitted_ids"], [])
+        self.assertIsNone(st["you"]["facts"])
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))  # темы не расходуются
+        self.assertEqual(st["fact_constraints"]["max_len"], FACT_MAX_LEN)
+        self.assertEqual(st["fact_constraints"]["write_seconds"], FACT_WRITE_SECONDS)
+        self.assertEqual(st["fact_constraints"]["guess_seconds"], FACT_GUESS_SECONDS)
+        self.assertEqual(st["fact_constraints"]["reveal_seconds"], FACT_REVEAL_SECONDS)
+        # не-хост не может запустить
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code2, players2[1]["id"], players2[1]["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+
+    def test_submit_facts_validation(self) -> None:
+        store, clock, code, players = self._facts_room()
+        p = players[0]
+        # до старта игры (в лобби) слать факты нельзя
+        code_l, players_l = make_room(store, 3, prefix="L")
+        store.set_mode(code_l, players_l[0]["id"], players_l[0]["token"], "facts")
+        with self.assertRaises(GameError) as ctx:
+            store.submit_facts(code_l, players_l[0]["id"], players_l[0]["token"], claims_for("L0"), 0)
+        self.assertEqual(ctx.exception.code, "conflict")
+        bad_payloads = [
+            (None, 0), ("строка", 0), ([], 0), (["один", "два"], 0),
+            (["один", "два", "три", "четыре"], 0),
+            (["", "два", "три"], 0), (["   ", "два", "три"], 0),
+            (["один", "\n\t ", "три"], 0), (["один", 2, "три"], 0),
+            (["один", "два", None], 0),
+            (["один", "два", "я" * (FACT_MAX_LEN + 1)], 0),
+            (["один", "один", "три"], 0), (["один ", " ОДИН", "три"], 0),
+            (claims_for("P0"), -1), (claims_for("P0"), 3), (claims_for("P0"), None),
+            (claims_for("P0"), "1"), (claims_for("P0"), 1.0), (claims_for("P0"), True),
+            (claims_for("P0"), [1]),
+        ]
+        for claims, lie in bad_payloads:
+            with self.assertRaises(GameError) as ctx:
+                store.submit_facts(code, p["id"], p["token"], claims, lie)
+            self.assertEqual(ctx.exception.code, "bad_request", (claims, lie))
+        with self.assertRaises(GameError) as ctx:
+            store.submit_facts(code, p["id"], "wrong-token", claims_for("P0"), 0)
+        self.assertEqual(ctx.exception.code, "session_lost")
+        # нормальные факты чистятся от лишних пробелов и переносов
+        st = store.submit_facts(code, p["id"], p["token"], ["  Люблю  Pudge ", "Играю\tза\nкерри", "Ношу   Aegis"], 2)
+        self.assertEqual(st["phase"], "facts_writing")
+        self.assertEqual(st["facts_submitted_count"], 1)
+        self.assertEqual(st["facts_submitted_ids"], [p["id"]])
+        self.assertEqual(st["you"]["facts"], {"claims": ["Люблю Pudge", "Играю за керри", "Ношу Aegis"], "lie": 2})
+        # максимальная длина допустима
+        long_claims = ["я" * FACT_MAX_LEN, "б" * FACT_MAX_LEN, "в" * FACT_MAX_LEN]
+        st = store.submit_facts(code, p["id"], p["token"], long_claims, 1)
+        self.assertEqual(st["you"]["facts"], {"claims": long_claims, "lie": 1})
+
+    def test_facts_submit_overwrite_and_privacy_during_writing(self) -> None:
+        store, clock, code, players = self._facts_room()
+        p0, p1, p2 = players
+        st = store.submit_facts(code, p0["id"], p0["token"], claims_for("P0", "v1"), 0)
+        # автор видит свои факты и свою ложь, остальные — только счётчик
+        other = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(other["facts_submitted_count"], 1)
+        self.assertEqual(other["facts_submitted_ids"], [p0["id"]])
+        self.assertIsNone(other["you"]["facts"])
+        self.assertEqual(other["fact_claims"], [])
+        self.assertIsNone(other["fact_lie"])
+        raw_other = json.dumps(other, ensure_ascii=False)
+        self.assertNotIn("утверждение", raw_other)
+        # перезапись до конца сбора
+        st = store.submit_facts(code, p0["id"], p0["token"], claims_for("P0", "v2"), 2)
+        self.assertEqual(st["phase"], "facts_writing")
+        self.assertEqual(st["facts_submitted_count"], 1)
+        self.assertEqual(st["you"]["facts"]["lie"], 2)
+        self.assertEqual(st["you"]["facts"]["claims"], claims_for("P0", "v2"))
+        # как только прислали все — сразу начинается угадывание
+        store.submit_facts(code, p1["id"], p1["token"], claims_for("P1"), 1)
+        st = store.submit_facts(code, p2["id"], p2["token"], claims_for("P2"), 2)
+        self.assertEqual(st["phase"], "facts_guessing")
+        with self.assertRaises(GameError) as ctx:
+            store.submit_facts(code, p1["id"], p1["token"], claims_for("P1"), 0)
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    # ------------------------------------------------------------------ #
+    #  Угадывание и очки                                                  #
+    # ------------------------------------------------------------------ #
+
+    def test_full_facts_flow_privacy_and_scoring(self) -> None:
+        store, clock, code, players = self._facts_room()
+        p0, p1, p2 = players
+        st = submit_all_facts(store, code, players, [0, 1, 2])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_author_id"], p0["id"])
+        self.assertEqual(st["fact_author_name"], "P0")
+        self.assertEqual(st["fact_claims"], claims_for("P0"))
+        self.assertEqual(st["fact_number"], 1)
+        self.assertEqual(st["fact_authors_total"], 3)
+        self.assertEqual(st["fact_total"], 2)
+        self.assertEqual(st["fact_guessed_count"], 0)
+        self.assertEqual(st["fact_guessed_ids"], [])
+        self.assertIsNone(st["fact_lie"])
+
+        # приватность: до разоблачения ложь не утекает никому, кроме автора
+        for viewer, role in ((p0, "author"), (p1, "guesser"), (p2, "guesser")):
+            v = store.get_state(code, viewer["id"], viewer["token"])
+            self.assertIsNone(v["fact_lie"])
+            self.assertEqual(v["fact_guesses"], [])
+            self.assertEqual(v["fact_turn_points"], [])
+            if role == "author":
+                self.assertEqual(v["you"]["fact_lie"], 0)
+                self.assertIsNone(v["you"]["fact_guess"])
+            else:
+                self.assertIsNone(v["you"]["fact_lie"])
+                self.assertIsNone(v["you"]["fact_guess"])
+        raw = json.dumps(store.get_state(code, p1["id"], p1["token"]), ensure_ascii=False)
+        self.assertIn('"fact_lie": null', raw)
+        self.assertIn('"facts": null', raw)
+        self.assertIn('"fact_guess": null', raw)
+        self.assertNotIn('"fact_lie": 0', raw)
+
+        # автор не может угадывать свой факт; остальные могут; кривые индексы — 400
+        with self.assertRaises(GameError) as ctx:
+            store.guess_lie(code, p0["id"], p0["token"], 0)
+        self.assertEqual(ctx.exception.code, "forbidden")
+        for bad in (-1, 3, None, "0", True, [0]):
+            with self.assertRaises(GameError) as ctx:
+                store.guess_lie(code, p1["id"], p1["token"], bad)
+            self.assertEqual(ctx.exception.code, "bad_request", bad)
+
+        # P1 выбирает 1 (неверно), P2 — 0 (верно) → разоблачение
+        st = store.guess_lie(code, p1["id"], p1["token"], 1)
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_guessed_ids"], [p1["id"]])
+        v1 = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(v1["you"]["fact_guess"], 1)
+        self.assertIsNone(v1["fact_lie"])  # даже свой выбор не раскрывает ложь раньше времени
+        st = store.guess_lie(code, p2["id"], p2["token"], 0)
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual(st["fact_lie"], 0)
+        self.assertEqual(st["fact_guesses"], [
+            {"voter_id": p1["id"], "voter_name": "P1", "guess": 1, "correct": False},
+            {"voter_id": p2["id"], "voter_name": "P2", "guess": 0, "correct": True},
+        ])
+        self.assertEqual(st["fact_guessed_count"], 2)
+        self.assertEqual(st["fact_total"], 2)
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p0["id"]: 1, p2["id"]: 1})
+        scores = {x["name"]: x["score"] for x in st["players"]}
+        self.assertEqual(scores, {"P0": 1, "P1": 0, "P2": 1})
+        # во время разоблачения автор тоже видит свою ложь, а верхнеуровневое поле раскрыто всем
+        for p in players:
+            v = store.get_state(code, p["id"], p["token"])
+            self.assertEqual(v["fact_lie"], 0)
+        self.assertEqual(store.get_state(code, p0["id"], p0["token"])["you"]["fact_lie"], 0)
+
+        # угадывать после разоблачения нельзя; следующий ход — только хост
+        with self.assertRaises(GameError) as ctx:
+            store.guess_lie(code, p1["id"], p1["token"], 0)
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.next_fact(code, p1["id"], p1["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+
+        # ход 2: автор P1, ложь 1. P0 угадывает верно, P2 — неверно
+        st = store.next_fact(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_author_id"], p1["id"])
+        self.assertEqual(st["fact_number"], 2)
+        self.assertEqual(st["fact_claims"], claims_for("P1"))
+        self.assertIsNone(st["you"]["fact_lie"])  # P0 теперь не автор
+        self.assertEqual(store.get_state(code, p1["id"], p1["token"])["you"]["fact_lie"], 1)
+        store.guess_lie(code, p0["id"], p0["token"], 1)
+        st = store.guess_lie(code, p2["id"], p2["token"], 0)
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual(st["fact_lie"], 1)
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p0["id"]: 1, p1["id"]: 1})
+        scores = {x["name"]: x["score"] for x in st["players"]}
+        self.assertEqual(scores, {"P0": 2, "P1": 1, "P2": 1})
+
+        # ход 3: автор P2, ложь 2. Оба угадывают верно
+        store.next_fact(code, p0["id"], p0["token"])
+        store.guess_lie(code, p0["id"], p0["token"], 2)
+        st = store.guess_lie(code, p1["id"], p1["token"], 2)
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p0["id"]: 1, p1["id"]: 1})
+        scores = {x["name"]: x["score"] for x in st["players"]}
+        self.assertEqual(scores, {"P0": 3, "P1": 2, "P2": 1})
+
+        # после последней карточки — итоги игры
+        st = store.next_fact(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], p0["id"])
+        self.assertEqual(st["facts_winner_id"], p0["id"])
+        self.assertEqual(st["result_reason"], "Победил P0: 3 очка за игру!")
+        self.assertEqual(len(st["facts_summary"]), 3)
+        self.assertEqual([x["author_name"] for x in st["facts_summary"]], ["P0", "P1", "P2"])
+        self.assertEqual([x["lie"] for x in st["facts_summary"]], [0, 1, 2])
+        self.assertEqual(st["facts_summary"][0]["claims"], claims_for("P0"))
+        self.assertEqual(len(st["facts_summary"][1]["guesses"]), 2)
+        self.assertTrue(st["facts_summary"][1]["guesses"][0]["correct"])
+        self.assertEqual({x["id"]: x["points"] for x in st["round_points"]},
+                         {p0["id"]: 3, p1["id"]: 2, p2["id"]: 1})
+        # в итогах нет шпионских полей
+        self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["theme"])
+        self.assertEqual(st["votes"], [])
+        self.assertEqual(st["judge_votes"], [])
+        # после итогов next_fact уже нельзя
+        with self.assertRaises(GameError) as ctx:
+            store.next_fact(code, p0["id"], p0["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_unique_winner_in_facts_result(self) -> None:
+        store, clock, code, players = self._facts_room(4)
+        p0, p1, p2, p3 = players
+        submit_all_facts(store, code, players, [0, 1, 2, 0])
+        # P0 (ложь 0): P1, P2, P3 — мимо; автор +3
+        for g in (p1, p2, p3):
+            store.guess_lie(code, g["id"], g["token"], 1)
+        self.assertEqual(store.get_state(code, p0["id"], p0["token"])["phase"], "facts_reveal")
+        store.next_fact(code, p0["id"], p0["token"])
+        # P1 (ложь 1): все угадывают верно → +1 каждому, автору 0
+        for g in (p0, p2, p3):
+            store.guess_lie(code, g["id"], g["token"], 1)
+        store.next_fact(code, p0["id"], p0["token"])
+        # P2 (ложь 2), P3 (ложь 0): все угадывают верно
+        for author_lie in (2, 0):
+            st = store.get_state(code, p0["id"], p0["token"])
+            author = st["fact_author_id"]
+            for g in players:
+                if g["id"] != author:
+                    store.guess_lie(code, g["id"], g["token"], author_lie)
+            store.next_fact(code, p0["id"], p0["token"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        # P0: +3 за факт (трое мимо) + по +1 за три чужих факта = 6; остальные — по 2 (угадали два чужих)
+        scores = {x["name"]: x["score"] for x in st["players"]}
+        self.assertEqual(scores, {"P0": 6, "P1": 2, "P2": 2, "P3": 2})
+        self.assertEqual(st["facts_winner_id"], p0["id"])
+        self.assertEqual(st["winner"], p0["id"])
+        self.assertIn("Победил P0: 6 очков за игру!", st["result_reason"])
+
+    def test_guess_vote_can_be_changed_before_all_vote(self) -> None:
+        store, clock, code, players = self._facts_room(4)
+        p0, p1, p2, p3 = players
+        submit_all_facts(store, code, players, [0, 1, 2, 0])
+        store.guess_lie(code, p1["id"], p1["token"], 1)
+        st = store.guess_lie(code, p1["id"], p1["token"], 2)  # передумал
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_guessed_count"], 1)
+        store.guess_lie(code, p2["id"], p2["token"], 0)
+        st = store.guess_lie(code, p2["id"], p2["token"], 1)  # тоже передумал
+        self.assertEqual(st["fact_guessed_count"], 2)
+        self.assertEqual(st["phase"], "facts_guessing")
+        st = store.guess_lie(code, p3["id"], p3["token"], 0)
+        self.assertEqual(st["phase"], "facts_reveal")
+        guesses = {g["voter_id"]: (g["guess"], g["correct"]) for g in st["fact_guesses"]}
+        self.assertEqual(guesses, {p1["id"]: (2, False), p2["id"]: (1, False), p3["id"]: (0, True)})
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p0["id"]: 2, p3["id"]: 1})
+
+    # ------------------------------------------------------------------ #
+    #  Таймеры                                                            #
+    # ------------------------------------------------------------------ #
+
+    def test_writing_timeout_with_subset_and_guess_timeout(self) -> None:
+        store, clock, code, players = self._facts_room()
+        p0, p1, p2 = players
+        store.submit_facts(code, p0["id"], p0["token"], claims_for("P0"), 0)
+        clock.advance(FACT_WRITE_SECONDS + 1)
+        st = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_author_id"], p0["id"])
+        self.assertEqual(st["fact_authors_total"], 1)
+        self.assertEqual(st["fact_total"], 2)
+        # P1 успел угадать верно, P2 не успел — по таймауту P2 очков не получает
+        store.guess_lie(code, p1["id"], p1["token"], 0)
+        self.assertEqual(store.get_state(code, p1["id"], p1["token"])["phase"], "facts_guessing")
+        clock.advance(FACT_GUESS_SECONDS + 1)
+        st = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual(st["fact_guesses"], [
+            {"voter_id": p1["id"], "voter_name": "P1", "guess": 0, "correct": True},
+        ])
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p1["id"]: 1})
+        scores = {x["name"]: x["score"] for x in st["players"]}
+        self.assertEqual(scores, {"P0": 0, "P1": 1, "P2": 0})
+        # авторы — только те, кто успел прислать факты, поэтому после P0 игра заканчивается
+        st = store.next_fact(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["facts_winner_id"], p1["id"])
+        self.assertEqual(st["winner"], p1["id"])
+        self.assertEqual(st["result_reason"], "Победил P1: 1 очко за игру!")
+        self.assertEqual([x["author_name"] for x in st["facts_summary"]], ["P0"])
+
+    def test_zero_guesses_author_gets_nothing_on_timeout(self) -> None:
+        store, clock, code, players = self._facts_room()
+        submit_all_facts(store, code, players, [0, 1, 2])
+        clock.advance(FACT_GUESS_SECONDS + 1)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual(st["fact_guesses"], [])
+        self.assertEqual(st["fact_turn_points"], [])
+        self.assertEqual([x["score"] for x in st["players"]], [0, 0, 0])
+        # разоблачение само перелистывается на следующего автора
+        clock.advance(FACT_REVEAL_SECONDS + 1)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_author_id"], players[1]["id"])
+        self.assertEqual(st["fact_number"], 2)
+
+    def test_writing_timeout_none_submitted_ends_without_winner(self) -> None:
+        store, clock, code, players = self._facts_room()
+        clock.advance(FACT_WRITE_SECONDS + 1)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["facts_winner_id"])
+        self.assertIn("без результата", st["result_reason"])
+        self.assertEqual(st["facts_summary"], [])
+        self.assertEqual([x["score"] for x in st["players"]], [0, 0, 0])
+        # из такого результата можно начать заново
+        st = store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "facts_writing")
+        self.assertEqual(st["round_number"], 2)
+
+    def test_no_guesses_reveal_auto_advances_through_all(self) -> None:
+        store, clock, code, players = self._facts_room()
+        submit_all_facts(store, code, players, [0, 1, 2])
+        for i in range(3):
+            st = store.get_state(code, players[0]["id"], players[0]["token"])
+            self.assertEqual(st["phase"], "facts_guessing")
+            self.assertEqual(st["fact_number"], i + 1)
+            clock.advance(FACT_GUESS_SECONDS + 1)
+            st = store.get_state(code, players[0]["id"], players[0]["token"])
+            self.assertEqual(st["phase"], "facts_reveal")
+            clock.advance(FACT_REVEAL_SECONDS + 1)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["facts_winner_id"])
+        self.assertEqual(st["result_reason"], "Никто не набрал очков — ничья!")
+
+    # ------------------------------------------------------------------ #
+    #  Выход игроков                                                      #
+    # ------------------------------------------------------------------ #
+
+    def test_leave_during_writing_advances_when_remaining_submitted(self) -> None:
+        store, clock, code, players = self._facts_room(4)
+        p0, p1, p2, p3 = players
+        store.submit_facts(code, p0["id"], p0["token"], claims_for("P0"), 0)
+        store.submit_facts(code, p1["id"], p1["token"], claims_for("P1"), 1)
+        res = store.leave_room(code, p3["id"], p3["token"])
+        self.assertTrue(res["left"])
+        st = store.get_state(code, p2["id"], p2["token"])
+        self.assertEqual(st["phase"], "facts_writing")
+        self.assertEqual(st["facts_total"], 3)
+        st = store.submit_facts(code, p2["id"], p2["token"], claims_for("P2"), 2)
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_authors_total"], 3)
+        self.assertNotIn(p3["id"], [x["id"] for x in st["players"]])
+
+    def test_leave_with_too_few_players_cancels_facts_game(self) -> None:
+        store, clock, code, players = self._facts_room()
+        store.submit_facts(code, players[0]["id"], players[0]["token"], claims_for("P0"), 0)
+        res = store.leave_room(code, players[2]["id"], players[2]["token"])
+        self.assertTrue(res["left"])
+        room = store._rooms[code]
+        self.assertEqual(room.phase, "lobby")
+        self.assertEqual(room.mode, "facts")
+        self.assertIn(f"меньше {MIN_PLAYERS}", room.notice)
+        self.assertEqual(room.facts, {})
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertIsNone(st["you"]["facts"])
+
+    def test_author_leaving_during_guessing_skips_to_next_author(self) -> None:
+        store, clock, code, players = self._facts_room(4)
+        p0, p1, p2, p3 = players
+        submit_all_facts(store, code, players, [0, 1, 2, 0])
+        res = store.leave_room(code, p0["id"], p0["token"])
+        self.assertTrue(res["left"])
+        st = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_author_id"], p1["id"])
+        self.assertEqual(st["fact_author_name"], "P1")
+        self.assertEqual(st["fact_claims"], claims_for("P1"))
+        self.assertEqual(st["fact_number"], 1)
+        self.assertEqual(st["fact_authors_total"], 3)
+        self.assertEqual(st["fact_total"], 2)
+        # новый хост — P1
+        self.assertEqual(st["host_id"], p1["id"])
+        self.assertTrue(st["you"]["is_host"])
+        # P2 угадывает верно, P3 мимо → разоблачение; в итогах только оставшиеся авторы
+        store.guess_lie(code, p2["id"], p2["token"], 1)
+        st = store.guess_lie(code, p3["id"], p3["token"], 0)
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual(st["fact_lie"], 1)
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p1["id"]: 1, p2["id"]: 1})
+        st = store.next_fact(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_author_id"], p2["id"])
+        self.assertEqual(st["fact_author_name"], "P2")
+        self.assertEqual(st["fact_number"], 2)
+        self.assertEqual(st["fact_total"], 2)
+        # P1 угадал, P3 — нет
+        store.guess_lie(code, p1["id"], p1["token"], 2)
+        st = store.guess_lie(code, p3["id"], p3["token"], 0)
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p1["id"]: 1, p2["id"]: 1})
+        st = store.next_fact(code, p1["id"], p1["token"])
+        self.assertEqual(st["fact_author_id"], p3["id"])
+        self.assertEqual(st["fact_number"], 3)
+        st = store.guess_lie(code, p1["id"], p1["token"], 0)
+        st = store.guess_lie(code, p2["id"], p2["token"], 0)
+        self.assertEqual(st["phase"], "facts_reveal")
+        st = store.next_fact(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual([x["author_name"] for x in st["facts_summary"]], ["P1", "P2", "P3"])
+        self.assertEqual({x["name"]: x["score"] for x in st["players"]}, {"P1": 3, "P2": 3, "P3": 0})
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["facts_winner_id"])
+        self.assertEqual(st["result_reason"], "Ничья: P1, P2 — по 3 очка за игру!")
+
+    def test_guesser_leaving_can_complete_guesses(self) -> None:
+        store, clock, code, players = self._facts_room(4)
+        p0, p1, p2, p3 = players
+        submit_all_facts(store, code, players, [0, 1, 2, 0])
+        # ход P0: P1 угадал верно, P2 угадал мимо; P3 выходит — все оставшиеся уже угадали
+        store.guess_lie(code, p1["id"], p1["token"], 0)
+        store.guess_lie(code, p2["id"], p2["token"], 2)
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_guessed_count"], 2)
+        res = store.leave_room(code, p3["id"], p3["token"])
+        self.assertTrue(res["left"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual(st["fact_guesses"], [
+            {"voter_id": p1["id"], "voter_name": "P1", "guess": 0, "correct": True},
+            {"voter_id": p2["id"], "voter_name": "P2", "guess": 2, "correct": False},
+        ])
+        self.assertEqual({x["id"]: x["points"] for x in st["fact_turn_points"]}, {p0["id"]: 1, p1["id"]: 1})
+        # вышедший P3 не получает очков и не появляется в итогах
+        self.assertEqual(st["fact_total"], 2)
+        scores = {x["name"]: x["score"] for x in st["players"]}
+        self.assertEqual(scores, {"P0": 1, "P1": 1, "P2": 0})
+
+    def test_author_leaving_during_reveal_advances(self) -> None:
+        store, clock, code, players = self._facts_room(4)
+        p0, p1, p2, p3 = players
+        submit_all_facts(store, code, players, [0, 1, 2, 0])
+        store.guess_lie(code, p1["id"], p1["token"], 0)
+        store.guess_lie(code, p2["id"], p2["token"], 1)
+        store.guess_lie(code, p3["id"], p3["token"], 1)
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "facts_reveal")
+        res = store.leave_room(code, p0["id"], p0["token"])
+        self.assertTrue(res["left"])
+        st = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "facts_guessing")
+        self.assertEqual(st["fact_author_id"], p1["id"])
+        self.assertEqual(st["fact_number"], 1)  # после ухода P0 его карточка была первой из оставшихся
+        self.assertEqual(st["fact_authors_total"], 3)
+        self.assertEqual(st["host_id"], p1["id"])
+        self.assertEqual([x["name"] for x in st["players"]], ["P1", "P2", "P3"])
+
+    def test_guesser_leaving_during_reveal_keeps_scored_result(self) -> None:
+        store, clock, code, players = self._facts_room(4)
+        p0, p1, p2, p3 = players
+        submit_all_facts(store, code, players, [0, 1, 2, 0])
+        store.guess_lie(code, p1["id"], p1["token"], 0)
+        store.guess_lie(code, p2["id"], p2["token"], 1)
+        store.guess_lie(code, p3["id"], p3["token"], 1)
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "facts_reveal")
+        self.assertEqual(st["players"][0]["score"], 2)  # автор получил +2 за двух ошибившихся
+        res = store.leave_room(code, p2["id"], p2["token"])
+        self.assertTrue(res["left"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "facts_reveal")
+        scores = {x["name"]: x["score"] for x in st["players"]}
+        self.assertEqual(scores, {"P0": 2, "P1": 1, "P3": 0})
+
+    # ------------------------------------------------------------------ #
+    #  Взаимодействие с «Кто шпион?» и повторы игры                       #
+    # ------------------------------------------------------------------ #
+
+    def test_to_lobby_and_second_facts_round_keeps_scores_and_mode(self) -> None:
+        store, clock, code, players = self._facts_room()
+        submit_all_facts(store, code, players, [0, 1, 2])
+        for lie in (0, 1, 2):
+            st = store.get_state(code, players[0]["id"], players[0]["token"])
+            author = st["fact_author_id"]
+            for p in players:
+                if p["id"] != author:
+                    store.guess_lie(code, p["id"], p["token"], lie)
+            store.next_fact(code, players[0]["id"], players[0]["token"])
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "draw")
+        # в лобби — режим сохраняется, очки и счёт раунда очищаются
+        st = store.to_lobby(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["mode"], "facts")
+        # каждый угадал по два чужих факта, авторам за верные ответы очков не дали
+        self.assertEqual([x["score"] for x in st["players"]], [2, 2, 2])
+        self.assertEqual(st["round_points"], [])
+        # второй раунд в том же режиме: очки копятся, факты прошлого раунда стёрты
+        st = store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "facts_writing")
+        self.assertEqual(st["round_number"], 2)
+        self.assertEqual(st["facts_submitted_count"], 0)
+        self.assertIsNone(st["you"]["facts"])
+        self.assertEqual(st["round_points"], [])
+        store.submit_facts(code, players[0]["id"], players[0]["token"], claims_for("P0", "new"), 1)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["you"]["facts"]["claims"], claims_for("P0", "new"))
+        self.assertEqual(st["players"][0]["score"], 2)
+        self.assertEqual(st["round_points"], [])
+
+    def test_facts_does_not_consume_themes_and_spy_mode_still_works(self) -> None:
+        store, clock, code, players = self._facts_room()
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))
+        submit_all_facts(store, code, players, [0, 1, 2])
+        for lie in (2, 1, 0):
+            st = store.get_state(code, players[0]["id"], players[0]["token"])
+            author = st["fact_author_id"]
+            for p in players:
+                if p["id"] != author:
+                    store.guess_lie(code, p["id"], p["token"], lie)
+            store.next_fact(code, players[0]["id"], players[0]["token"])
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))
+        self.assertEqual(st["themes_total"], len(TEST_THEMES))
+        self.assertEqual(store.used_theme_ids(), [])
+        # возвращаемся в лобби, переключаемся на шпиона — очки сброшены, темы на месте
+        store.to_lobby(code, players[0]["id"], players[0]["token"])
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "spy")
+        self.assertEqual(st["mode"], "spy")
+        self.assertEqual([x["score"] for x in st["players"]], [0, 0, 0])
+        st = store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "playing")
+        self.assertEqual(st["themes_left"], len(TEST_THEMES) - 1)
+        self.assertIsNone(st["you"]["facts"])
+        self.assertIsNone(st["fact_author_id"])
+        self.assertIsNone(st["fact_lie"])
+        self.assertEqual(st["fact_claims"], [])
+        self.assertEqual(len(store.used_theme_ids()), 1)
+
+    def test_spy_round_cannot_switch_mode_mid_game(self) -> None:
+        store, clock = make_store()
+        code, players = make_room(store, 3)
+        store.start_round(code, players[0]["id"], players[0]["token"])
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, players[0]["id"], players[0]["token"], "facts")
+        self.assertEqual(ctx.exception.code, "conflict")
+        # шпионские действия в режиме фактов недоступны
+        code_f, players_f = make_room(store, 3, prefix="F")
+        start_facts(store, code_f, players_f)
+        with self.assertRaises(GameError) as ctx:
+            store.begin_voting(code_f, players_f[0]["id"], players_f[0]["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.advance_turn(code_f, players_f[0]["id"], players_f[0]["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.guess_theme(code_f, players_f[0]["id"], players_f[0]["token"], "Пудж")
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.judge_guess(code_f, players_f[0]["id"], players_f[0]["token"], True)
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.cast_vote(code_f, players_f[0]["id"], players_f[0]["token"], players_f[1]["id"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        # и наоборот: факты в шпионском раунде недоступны
+        with self.assertRaises(GameError) as ctx:
+            store.submit_facts(code, players[0]["id"], players[0]["token"], claims_for("P0"), 0)
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.guess_lie(code, players[0]["id"], players[0]["token"], 0)
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.next_fact(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_new_player_cannot_join_mid_facts_game(self) -> None:
+        store, clock, code, players = self._facts_room()
+        with self.assertRaises(GameError) as ctx:
+            store.join_room(code, "Late")
+        self.assertEqual(ctx.exception.code, "conflict")
+        self.assertEqual(len(store._rooms[code].players), 3)
 
 
 if __name__ == "__main__":

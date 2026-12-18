@@ -25,7 +25,8 @@
     acting: false,
     busy: false,
     offline: false,
-    toastTimer: null
+    toastTimer: null,
+    factsDraft: null
   };
 
   // ------------------------------------------------------------------ //
@@ -186,6 +187,7 @@
     if (!state.session || st.code !== state.session.code) return;
     state.room = st;
     state.deadline = st.phase_remaining_ms == null ? 0 : Date.now() + st.phase_remaining_ms;
+    if (st.phase !== 'facts_writing') state.factsDraft = null;
     var phaseKey = st.code + ':' + st.phase + ':' + st.round_number;
     if (phaseKey !== state.phaseKey) {
       state.phaseKey = phaseKey;
@@ -262,7 +264,7 @@
     });
   }
 
-  function postAction(path, body) {
+  function postAction(path, body, okMsg) {
     var s = state.session;
     if (!s || state.acting) return;
     state.acting = true;
@@ -277,6 +279,7 @@
       if (state.session !== s) return;
       setOffline(false);
       if (res.state) applyState(res.state);
+      if (okMsg) toast(okMsg, 'ok');
       schedulePoll(400);
     }, function (err) {
       state.acting = false;
@@ -366,7 +369,8 @@
   function rulesHtml() {
     var total = state.info && state.info.themes_total != null ? state.info.themes_total : 208;
     return '' +
-      '<p><b>Один шпион против всех.</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам. Полного списка тем не видит никто: тема раскрывается только в конце раунда.</p>' +
+      '<p><b>В комнате две игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь.</p>' +
+      '<p><b>Кто шпион?</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам. Полного списка тем не видит никто: тема раскрывается только в конце раунда.</p>' +
       '<ol>' +
       '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
       '<li><b>Голосование.</b> Когда время вышло или хост нажал кнопку, все голосуют, кто шпион. Можно голосовать только за других.</li>' +
@@ -374,9 +378,16 @@
       '<li><b>Мирные решают.</b> Шпион побеждает, только если строго больше половины мирных сказали «Угадал» — тогда ему +2 очка. Если большинство сказало «Не угадал», голоса разделились, кто-то не успел за 60 секунд или шпион не назвал тему — побеждают мирные.</li>' +
       '<li><b>Шпион ушёл от ответа.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
       '</ol>' +
-      '<p><b>Очки.</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
-      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2.</p>' +
-      '<p><b>Совет.</b> Не называй тему прямо — иначе шпион сразу всё поймёт. Лучше спроси что-то, что поймёт только тот, кто знает тему.</p>';
+      '<p><b>Очки в «Кто шпион?».</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
+      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2. В игре «Два факта и ложь» темы не расходуются.</p>' +
+      '<p><b>Два факта и ложь.</b></p>' +
+      '<ol>' +
+      '<li><b>Пишем факты.</b> У каждого есть 3 минуты, чтобы написать о себе три утверждения про Dota 2: два правдивых и одно ложное. Ложное утверждение нужно отметить. Пока не пришлют факты все, свои можно менять.</li>' +
+      '<li><b>Угадываем ложь.</b> Авторы по очереди показывают свои тройки. Остальные за 45 секунд выбирают, какое утверждение ложное. Автор в это время не угадывает и видит, где его ложь.</li>' +
+      '<li><b>Разоблачение.</b> Все видят, где была ложь, кто что выбрал и кто сколько очков получил. Хост открывает следующую карточку, или она переключается сама через 45 секунд.</li>' +
+      '</ol>' +
+      '<p><b>Очки в «Два фактах и лжи».</b> Кто угадал ложь — <b>+1</b>. Автор получает <b>+1</b> за каждого, кто поверил в его ложь и выбрал правдивое утверждение. Кто не успел выбрать — не приносит очков ни себе, ни автору. После всех карточек побеждает тот, у кого больше всех очков за игру; при равенстве — ничья.</p>' +
+      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать.</p>';
   }
 
   function handleAction(action, data, formEl) {
@@ -426,6 +437,48 @@
       case 'settings':
         postAction('/api/settings', { round_seconds: Number(data.seconds) });
         break;
+      case 'mode':
+        if (data.mode === 'spy' || data.mode === 'facts') postAction('/api/mode', { mode: data.mode });
+        break;
+      case 'facts-submit': {
+        var claims = [];
+        for (var fi = 0; fi < 3; fi++) {
+          var inp = $('fact-input-' + fi);
+          claims.push(inp ? String(inp.value || '') : '');
+        }
+        for (var ci = 0; ci < 3; ci++) {
+          if (!claims[ci].trim()) {
+            setFormError('facts', 'Заполни все три утверждения.');
+            var empty = $('fact-input-' + ci);
+            if (empty) empty.focus();
+            return;
+          }
+        }
+        var norm = claims.map(function (c) { return c.trim().replace(/\s+/g, ' ').toLowerCase(); });
+        if (norm[0] === norm[1] || norm[0] === norm[2] || norm[1] === norm[2]) {
+          setFormError('facts', 'Все три утверждения должны отличаться.');
+          return;
+        }
+        var lieEl = appEl.querySelector('.fact-lie:checked');
+        var lieVal = lieEl ? Number(lieEl.getAttribute('data-idx')) : null;
+        if (lieVal === null || !(lieVal === 0 || lieVal === 1 || lieVal === 2)) {
+          setFormError('facts', 'Отметь, какое из трёх утверждений — ложь.');
+          return;
+        }
+        setFormError('facts', '');
+        postAction('/api/facts', { claims: claims, lie: lieVal }, 'Факты сохранены');
+        break;
+      }
+      case 'lie': {
+        var lieIndex = Number(data.index);
+        if (lieIndex === 0 || lieIndex === 1 || lieIndex === 2) {
+          postAction('/api/lie', { index: lieIndex });
+        }
+        break;
+      }
+      case 'facts-next':
+        postAction('/api/facts-next', null);
+        break;
       case 'start':
         postAction('/api/start', null);
         break;
@@ -472,6 +525,7 @@
     opts = opts || {};
     var youId = room.you.id;
     var askerId = room.turn ? room.turn.asker_id : null;
+    var factAuthorId = opts.highlightFactAuthor || null;
     var votedMap = {};
     (opts.votedIds || room.voted_ids || []).forEach(function (id) { votedMap[id] = true; });
     var html = '<ul class="player-list">';
@@ -479,12 +533,14 @@
       var cls = 'player-item';
       if (p.id === youId) cls += ' is-you';
       if (opts.highlightAsker && p.id === askerId) cls += ' is-asker';
+      if (factAuthorId && p.id === factAuthorId) cls += ' is-fact-author';
       html += '<li class="' + cls + '">';
       html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
       html += '<div class="player-info"><div class="player-name">' + esc(p.name);
       if (p.is_host) html += '<span class="host-tag">Хост</span>';
       if (p.id === youId) html += '<span class="you-tag">Ты</span>';
       if (opts.highlightAsker && p.id === askerId) html += '<span class="asker-mark">спрашивает</span>';
+      if (factAuthorId && p.id === factAuthorId) html += '<span class="fact-mark">автор</span>';
       html += '</div>';
       if (opts.subHtml) html += '<div class="player-sub">' + opts.subHtml(p) + '</div>';
       html += '</div>';
@@ -526,9 +582,9 @@
     var themesLeft = info.themes_left != null ? info.themes_left : themeTotal;
     var html = '';
     html += '<section class="hero">';
-    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК</span>';
+    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК · 2 игры</span>';
     html += '<h1 class="hero-title">Кто шпион? <span class="text-radiant">Dota 2</span> <span class="text-dire">edition</span></h1>';
-    html += '<p class="hero-lead">Все мирные получают одну тему из Dota 2, а один из вас — шпион, который не знает тему и пытается её вычислить. Обсуждайте, задавайте вопросы и поймайте шпиона, пока он не угадал, о чём речь.</p>';
+    html += '<p class="hero-lead">Две игры для компании по Dota 2. «Кто шпион?» — все мирные знают тему, а шпион вычисляет её по вашим ответам. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где подвох. Играйте с телефонов или ПК в одной комнате.</p>';
     html += '</section>';
 
     if (themesLeft <= 0) {
@@ -541,7 +597,7 @@
     html += '<div class="field"><label for="home-name">Твоё имя</label><input class="input" id="home-name" name="name" maxlength="18" placeholder="Например, Invoker" value="' + esc(prefillName) + '" autocomplete="off" autocapitalize="words"></div>';
     html += '<button type="submit" class="btn primary big wide">Создать комнату</button>';
     html += '<p class="hint error" id="create-err"></p>';
-    html += '<p class="hint">Ты станешь хостом: сможешь менять длительность раунда, начинать голосование и запускать следующий раунд. В колоде ' + esc(themeTotal) + ' тем Dota 2, осталось ' + esc(themesLeft) + '.</p>';
+    html += '<p class="hint">Ты станешь хостом: сможешь выбрать игру, менять длительность обсуждения, начинать голосование и запускать следующий раунд. В колоде ' + esc(themeTotal) + ' тем Dota 2, осталось ' + esc(themesLeft) + ' — они нужны для «Кто шпион?».</p>';
     html += '</form>';
 
     html += '<form class="card home-card" data-action="join" novalidate autocomplete="off">';
@@ -557,7 +613,7 @@
     html += '<div class="home-steps">';
     html += '<div class="step-card"><span class="step-num">1</span><div><b>Создай комнату</b><p>Хост открывает игру на компьютере и получает код из 4 букв.</p></div></div>';
     html += '<div class="step-card"><span class="step-num">2</span><div><b>Позови друзей</b><p>Друзья открывают ссылку или вводят код на телефонах — в той же Wi-Fi сети или по общей ссылке.</p></div></div>';
-    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. Раунды по 3–8 минут, очки: шпион +2, мирные +1. Темы не повторяются.</p></div></div>';
+    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?» или «Два факта и ложь». Очки копятся в комнате.</p></div></div>';
     html += '</div>';
 
     appEl.innerHTML = html;
@@ -616,36 +672,58 @@
     html += '</section>';
 
     html += '<section class="card lobby-card">';
-    html += '<div><div class="field-label">Длительность обсуждения</div><div class="seg">';
-    (room.settings.round_choices || []).forEach(function (sec) {
-      var label = sec === 180 ? '3 минуты' : sec === 300 ? '5 минут' : '8 минут';
-      var active = sec === room.settings.round_seconds ? ' active' : '';
-      html += '<button type="button" class="seg-btn' + active + '" data-action="settings" data-seconds="' + esc(sec) + '"' + (isHost ? '' : ' disabled') + '>' + label + '</button>';
+    html += '<div><div class="field-label">Игра</div><div class="seg seg-mode">';
+    [['spy', 'Кто шпион?'], ['facts', 'Два факта и ложь']].forEach(function (m) {
+      var active = room.mode === m[0] ? ' active' : '';
+      html += '<button type="button" class="seg-btn' + active + '" data-action="mode" data-mode="' + m[0] + '"' + (isHost ? '' : ' disabled') + '>' + m[1] + '</button>';
     });
     html += '</div>';
-    if (!isHost) html += '<p class="hint">Длительность раунда меняет хост комнаты.</p>';
+    if (!isHost) html += '<p class="hint">Игру выбирает хост комнаты.</p>';
     html += '</div>';
+
+    var isFacts = room.mode === 'facts';
+    if (!isFacts) {
+      html += '<div><div class="field-label">Длительность обсуждения</div><div class="seg">';
+      (room.settings.round_choices || []).forEach(function (sec) {
+        var label = sec === 180 ? '3 минуты' : sec === 300 ? '5 минут' : '8 минут';
+        var active = sec === room.settings.round_seconds ? ' active' : '';
+        html += '<button type="button" class="seg-btn' + active + '" data-action="settings" data-seconds="' + esc(sec) + '"' + (isHost ? '' : ' disabled') + '>' + label + '</button>';
+      });
+      html += '</div>';
+      if (!isHost) html += '<p class="hint">Длительность раунда меняет хост комнаты.</p>';
+      html += '</div>';
+    }
 
     if (isHost) {
       var enoughPlayers = room.players.length >= room.min_players;
-      var canStart = enoughPlayers && !noThemes;
-      html += '<button type="button" class="btn primary big wide" data-action="start"' + (canStart ? '' : ' disabled') + '>Начать раунд</button>';
+      var canStart = enoughPlayers && (isFacts || !noThemes);
+      var startLabel = isFacts ? 'Начать игру' : 'Начать раунд';
+      html += '<button type="button" class="btn primary big wide" data-action="start"' + (canStart ? '' : ' disabled') + '>' + startLabel + '</button>';
       if (!enoughPlayers) {
         html += '<p class="hint">Кнопка станет активной, когда наберётся ' + esc(room.min_players) + ' игрока.</p>';
-      } else if (noThemes) {
-        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы.</p>';
+      } else if (!isFacts && noThemes) {
+        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы. В «Два факта и ложь» темы не нужны.</p>';
       }
     } else {
-      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ждём, пока хост начнёт раунд. Пока можно повторить правила.</span></div>';
+      var waitText = isFacts ? 'Ждём, пока хост начнёт игру. Пока можно повторить правила.' : 'Ждём, пока хост начнёт раунд. Пока можно повторить правила.';
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>' + waitText + '</span></div>';
     }
 
-    html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось: <b>' + esc(themesLeft) + '</b>. Использованные темы не возвращаются.</p>';
-
-    html += '<div class="mini-rules">';
-    html += '<div><b>1.</b> Все мирные видят одну тему, а шпион — нет. Он знает только, что он шпион.</div>';
-    html += '<div><b>2.</b> Задавайте вопросы по кругу. Первый спрашивающий выбирается случайно — шпион тоже может им стать, но чуть реже.</div>';
-    html += '<div><b>3.</b> Поймали шпиона — у него 60 секунд, чтобы вслепую назвать тему. Мирные видят тему и догадку и большинством решают, угадал ли он. Не поймали — побеждает он.</div>';
-    html += '</div>';
+    if (isFacts) {
+      html += '<p class="hint">Игра «Два факта и ложь»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<div class="mini-rules">';
+      html += '<div><b>1.</b> Каждый пишет о себе три утверждения про Dota 2: два правдивых и одно ложное — и тайно отмечает, где ложь. На это 3 минуты.</div>';
+      html += '<div><b>2.</b> Авторы по очереди показывают свои тройки. Остальные за 45 секунд угадывают, какое утверждение ложное; можно передумать, пока не ответят все.</div>';
+      html += '<div><b>3.</b> Угадал ложь — +1. Автор получает +1 за каждого, кто поверил в его ложь. После всех карточек побеждает тот, у кого больше всех очков за игру.</div>';
+      html += '</div>';
+    } else {
+      html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось: <b>' + esc(themesLeft) + '</b>. Использованные темы не возвращаются.</p>';
+      html += '<div class="mini-rules">';
+      html += '<div><b>1.</b> Все мирные видят одну тему, а шпион — нет. Он знает только, что он шпион.</div>';
+      html += '<div><b>2.</b> Задавайте вопросы по кругу. Первый спрашивающий выбирается случайно — шпион тоже может им стать, но чуть реже.</div>';
+      html += '<div><b>3.</b> Поймали шпиона — у него 60 секунд, чтобы вслепую назвать тему. Мирные видят тему и догадку и большинством решают, угадал ли он. Не поймали — побеждает он.</div>';
+      html += '</div>';
+    }
     html += '<div><button type="button" class="btn ghost small danger-text" data-action="leave">Выйти из комнаты</button></div>';
     html += '</section>';
 
@@ -973,6 +1051,300 @@
   }
 
   // ------------------------------------------------------------------ //
+  //  «Два факта и ложь»: написание фактов                               //
+  // ------------------------------------------------------------------ //
+
+  function ensureFactsDraft() {
+    var room = state.room;
+    if (!room) return null;
+    if (!state.factsDraft || state.factsDraft.code !== room.code || state.factsDraft.round !== room.round_number) {
+      var saved = room.you.facts || null;
+      state.factsDraft = {
+        code: room.code,
+        round: room.round_number,
+        claims: saved ? saved.claims.slice() : ['', '', ''],
+        lie: saved ? saved.lie : null
+      };
+    }
+    return state.factsDraft;
+  }
+
+  function factsPlaceholder(i) {
+    if (i === 0) return 'Например: у меня 3000 MMR';
+    if (i === 1) return 'Например: мой любимый герой — Pudge';
+    return 'Например: я ни разу не покупал Aegis';
+  }
+
+  function renderFactsWriting(room) {
+    var saved = room.you.facts || null;
+    var draft = state.factsDraft;
+    var claims = ['', '', ''];
+    var lie = null;
+    if (draft && draft.code === room.code && draft.round === room.round_number) {
+      claims = draft.claims.slice();
+      lie = draft.lie;
+    } else if (saved) {
+      claims = saved.claims.slice();
+      lie = saved.lie;
+    }
+    var submitted = room.facts_submitted_count || 0;
+    var total = room.facts_total || room.players.length;
+    var pct = total ? Math.round((submitted / total) * 100) : 0;
+    var maxLen = (room.fact_constraints && room.fact_constraints.max_len) || 120;
+
+    var html = gameHead(room, 'Два факта и ложь', '');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<form class="card facts-form-card" data-action="facts-submit" novalidate autocomplete="off">';
+    html += '<div class="vote-head"><div><div class="eyebrow">Пишем факты</div><h2>Три утверждения о себе</h2><p class="hint">Два утверждения должны быть правдой, одно — ложью. Отметь ложное: остальные увидят только три утверждения и будут искать, где подвох.</p></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на факты</div></div></div>';
+    html += '<div class="vote-progress"><span>Прислали факты: <b>' + esc(submitted) + ' из ' + esc(total) + '</b></span><span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+    for (var i = 0; i < 3; i++) {
+      var active = lie === i;
+      html += '<div class="fact-row' + (active ? ' is-lie' : '') + '">';
+      html += '<span class="fact-num">' + (i + 1) + '</span>';
+      html += '<input class="input fact-input" id="fact-input-' + i + '" data-idx="' + i + '" maxlength="' + esc(maxLen) + '" placeholder="' + esc(factsPlaceholder(i)) + '" value="' + esc(claims[i] || '') + '" autocapitalize="sentences">';
+      html += '<label class="lie-toggle' + (active ? ' selected' : '') + '"><input type="radio" name="fact-lie" class="fact-lie" data-idx="' + i + '"' + (active ? ' checked' : '') + '><span class="lie-box" aria-hidden="true">' + (active ? '✓' : '') + '</span><span class="lie-text">Это ложь</span></label>';
+      html += '</div>';
+    }
+    html += '<button type="submit" class="btn primary big wide">' + (saved ? 'Обновить факты' : 'Сохранить факты') + '</button>';
+    html += '<p class="hint error" id="facts-err"></p>';
+    if (saved) {
+      html += '<p class="hint facts-saved">Факты сохранены. Пока остальные пишут, можно изменить формулировки или отметить другую ложь.</p>';
+    } else {
+      html += '<p class="hint">Пока не пришлют факты все, свои можно менять сколько угодно. Если время выйдет, в игре останутся только те, кто успел.</p>';
+    }
+    html += '</form>';
+    html += '<section class="card tip-card"><b>Как придумать хорошие факты</b><p>Правда должна звучать правдоподобно, а ложь — так, чтобы в неё хотелось поверить. Например: «Мой любимый герой — Invoker», «Я собираю Aghanim\'s Scepter на Pudge», «Я выиграл 10 рейтинговых подряд». Чем ближе ложь к правде, тем сложнее угадать.</p></section>';
+    html += '</div>';
+    html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(total) + '</span></h2></div>' +
+      playersListHtml(room, { showVoted: true, votedIds: room.facts_submitted_ids }) +
+      '<div class="legend"><span class="voted-mark">✓</span> уже прислал факты</div></aside>';
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Два факта и ложь»: угадываем ложь                                 //
+  // ------------------------------------------------------------------ //
+
+  function renderFactsGuessing(room) {
+    var you = room.you;
+    var isAuthor = you.id === room.fact_author_id;
+    var authorName = room.fact_author_name || playerName(room, room.fact_author_id);
+    var total = room.fact_total || 0;
+    var guessed = room.fact_guessed_count || 0;
+    var pct = total ? Math.round((guessed / total) * 100) : 0;
+    var claims = room.fact_claims || [];
+    var chosen = you.fact_guess;
+    var hasChoice = chosen === 0 || chosen === 1 || chosen === 2;
+    var number = room.fact_number || 1;
+    var authorsTotal = room.fact_authors_total || 1;
+
+    var html = gameHead(room, 'Два факта и ложь · Карточка ' + number + ' из ' + authorsTotal, '');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card guess-card facts-guess-card">';
+    html += '<div class="facts-author-line"><span class="avatar ' + avatarClass(room.fact_author_id) + '">' + esc(initial(authorName)) + '</span><div class="facts-author-name"><div class="eyebrow">Утверждения о себе</div><h2>' + esc(authorName) + (isAuthor ? ' <span class="tag neutral">это ты</span>' : '') + '</h2></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на выбор</div></div></div>';
+    if (isAuthor) {
+      html += '<p class="hint">Остальные угадывают, какое из твоих утверждений — ложь. Твоя ложь подсвечена, но другие её не видят. Ждём их выбор.</p>';
+      html += '<div class="vote-progress facts-progress"><span>Выбрали: <b>' + esc(guessed) + ' из ' + esc(total) + '</b></span><span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+    } else {
+      html += '<p class="hint">Одно из трёх утверждений — ложь. Выбери его. Можно передумать, пока не ответят все.</p>';
+    }
+    html += '<div class="claim-list">';
+    claims.forEach(function (text, i) {
+      if (isAuthor) {
+        var isLie = you.fact_lie === i;
+        html += '<div class="claim-item static' + (isLie ? ' is-lie' : ' is-truth') + '">';
+        html += '<span class="fact-num">' + (i + 1) + '</span>';
+        html += '<div class="claim-text">' + esc(text) + '</div>';
+        html += '<span class="claim-tag ' + (isLie ? 'lie' : 'truth') + '">' + (isLie ? 'ложь' : 'правда') + '</span>';
+        html += '</div>';
+      } else {
+        var selected = chosen === i;
+        html += '<button type="button" class="claim-item selectable' + (selected ? ' selected' : '') + '" data-action="lie" data-index="' + i + '">';
+        html += '<span class="fact-num">' + (i + 1) + '</span>';
+        html += '<span class="claim-text">' + esc(text) + '</span>';
+        html += '<span class="claim-mark">' + (selected ? 'твой выбор' : 'это ложь?') + '</span>';
+        html += '</button>';
+      }
+    });
+    html += '</div>';
+    if (!isAuthor) {
+      html += '<div class="vote-progress facts-progress"><span>Угадали: <b>' + esc(guessed) + ' из ' + esc(total) + '</b></span><span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+      if (hasChoice) {
+        html += '<p class="hint judge-hint">Ты выбрал утверждение <b>' + (chosen + 1) + '</b>. Можно передумать, пока не ответят все.</p>';
+      } else {
+        html += '<p class="hint judge-hint">Выбери утверждение, которое считаешь ложью. Если угадаешь — +1 очко.</p>';
+      }
+    }
+    html += '</section>';
+    html += '<section class="card tip-card"><b>Как угадать</b><p>Автор старается замаскировать ложь под правду. Подумай, что он мог придумать, чтобы вас запутать. Автор получает +1 за каждого, кто поверил в его ложь.</p></section>';
+    html += '</div>';
+    html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(room.players.length) + '</span></h2></div>' +
+      playersListHtml(room, { showVoted: true, votedIds: room.fact_guessed_ids, highlightFactAuthor: room.fact_author_id }) +
+      '<div class="legend"><span class="voted-mark">✓</span> уже выбрал · автор не угадывает</div></aside>';
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Два факта и ложь»: разоблачение                                   //
+  // ------------------------------------------------------------------ //
+
+  function renderFactsReveal(room) {
+    var you = room.you;
+    var isHost = you.is_host;
+    var authorName = room.fact_author_name || playerName(room, room.fact_author_id);
+    var claims = room.fact_claims || [];
+    var lie = room.fact_lie;
+    var guesses = room.fact_guesses || [];
+    var number = room.fact_number || 1;
+    var authorsTotal = room.fact_authors_total || 1;
+    var isLast = number >= authorsTotal;
+    var missed = Math.max(0, (room.fact_total || 0) - (room.fact_guessed_count || 0));
+
+    var html = gameHead(room, 'Разоблачение · Карточка ' + number + ' из ' + authorsTotal, 'radiant');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card guess-card facts-reveal-card">';
+    html += '<div class="facts-author-line"><span class="avatar ' + avatarClass(room.fact_author_id) + '">' + esc(initial(authorName)) + '</span><div class="facts-author-name"><div class="eyebrow">Где была ложь</div><h2>' + esc(authorName) + '</h2></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">' + (isHost ? 'до автоперехода' : 'до следующей карточки') + '</div></div></div>';
+    html += '<div class="claim-list">';
+    claims.forEach(function (text, i) {
+      var isLie = i === lie;
+      var picked = guesses.filter(function (g) { return g.guess === i; });
+      html += '<div class="claim-item static ' + (isLie ? 'is-lie' : 'is-truth') + '">';
+      html += '<span class="fact-num">' + (i + 1) + '</span>';
+      html += '<div class="claim-body"><div class="claim-text">' + esc(text) + '</div>';
+      if (picked.length) {
+        html += '<div class="votes-wrap claim-picks">';
+        picked.forEach(function (g) {
+          if (isLie) html += '<span class="vote-chip judge-yes">' + esc(g.voter_name) + ' <span class="arrow">→</span> <span class="target">угадал(а) +1</span></span>';
+          else html += '<span class="vote-chip judge-no">' + esc(g.voter_name) + ' <span class="arrow">→</span> <span class="target">поверил(а) в ложь</span></span>';
+        });
+        html += '</div>';
+      } else if (!isLie) {
+        html += '<div class="claim-none">Никто не выбрал это утверждение.</div>';
+      }
+      html += '</div>';
+      html += '<span class="claim-tag ' + (isLie ? 'lie' : 'truth') + '">' + (isLie ? 'ложь' : 'правда') + '</span>';
+      html += '</div>';
+    });
+    html += '</div>';
+    if (guesses.length === 0) {
+      html += '<p class="hint claim-missed">Никто не успел выбрать — автору и угадывающим очков не досталось.</p>';
+    } else if (missed > 0) {
+      html += '<p class="hint claim-missed">Не успели выбрать: ' + esc(missed) + '. Они не получают очков, а автору за них ничего не начисляется.</p>';
+    }
+    html += '<div class="turn-points"><span class="turn-points-label">Очки за карточку</span><div class="votes-wrap">';
+    if (room.fact_turn_points && room.fact_turn_points.length) {
+      room.fact_turn_points.forEach(function (r) {
+        html += '<span class="point-chip"><b>+' + esc(r.points) + '</b> ' + esc(playerName(room, r.id)) + '</span>';
+      });
+    } else {
+      html += '<span class="hint">Никто не заработал очков на этой карточке.</span>';
+    }
+    html += '</div></div>';
+    if (isHost) {
+      html += '<div class="vote-foot facts-next-row"><span>' + (isLast ? 'Это была последняя карточка.' : 'Дальше — карточка ' + (number + 1) + ' из ' + authorsTotal + '.') + '</span>';
+      html += '<button type="button" class="btn primary" data-action="facts-next">' + (isLast ? 'К итогам игры' : 'Следующая карточка') + '</button></div>';
+    } else {
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>' + (isLast ? 'Ждём, пока хост откроет итоги игры.' : 'Ждём, пока хост откроет следующую карточку.') + '</span></div>';
+    }
+    html += '</section>';
+    html += '<section class="card tip-card"><b>Как считаются очки</b><p>Каждый, кто выбрал ложное утверждение, получает +1. Автор получает +1 за каждого, кто поверил в ложь и выбрал правдивое утверждение. Кто не успел выбрать — не приносит очков ни себе, ни автору. Через 45 секунд карточка сменится сама.</p></section>';
+    html += '</div>';
+    html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(room.players.length) + '</span></h2></div>' +
+      playersListHtml(room, {}) + '</aside>';
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Два факта и ложь»: итоги игры                                     //
+  // ------------------------------------------------------------------ //
+
+  function factsSummaryHtml(room) {
+    var html = '';
+    (room.facts_summary || []).forEach(function (card, idx) {
+      html += '<div class="summary-card">';
+      html += '<div class="summary-author"><span class="fact-num">' + (idx + 1) + '</span><span class="player-name">' + esc(card.author_name) + '</span></div>';
+      html += '<div class="claim-list compact">';
+      (card.claims || []).forEach(function (text, i) {
+        var isLie = i === card.lie;
+        var picks = (card.guesses || []).filter(function (g) { return g.guess === i; }).map(function (g) { return g.voter_name; });
+        html += '<div class="claim-item static compact ' + (isLie ? 'is-lie' : 'is-truth') + '">';
+        html += '<span class="fact-num">' + (i + 1) + '</span>';
+        html += '<div class="claim-body"><div class="claim-text">' + esc(text) + '</div>';
+        if (picks.length) html += '<div class="claim-picks-inline">' + (isLie ? 'Угадали: ' : 'Поверили: ') + esc(picks.join(', ')) + '</div>';
+        html += '</div>';
+        html += '<span class="claim-tag ' + (isLie ? 'lie' : 'truth') + '">' + (isLie ? 'ложь' : 'правда') + '</span>';
+        html += '</div>';
+      });
+      html += '</div></div>';
+    });
+    if (!(room.facts_summary || []).length) html += '<p class="hint">Карточек нет.</p>';
+    return html;
+  }
+
+  function renderFactsResult(room) {
+    var you = room.you;
+    var isHost = you.is_host;
+    var winner = null;
+    (room.players || []).forEach(function (p) { if (p.id === room.facts_winner_id) winner = p; });
+
+    var html = gameHead(room, 'Два факта и ложь · Итоги', winner ? 'radiant' : '');
+    html += '<section class="result-hero ' + (winner ? 'facts' : 'neutral') + '">';
+    html += '<div class="result-kicker">Игра ' + esc(room.round_number) + ' · Два факта и ложь</div>';
+    html += '<h1>' + (winner ? 'Победил ' + esc(winner.name) + '!' : 'Ничья!') + '</h1>';
+    html += '<p>' + esc(room.result_reason) + '</p>';
+    html += '</section>';
+
+    html += '<div class="result-grid">';
+
+    var plus = {};
+    (room.round_points || []).forEach(function (r) { plus[r.id] = r.points; });
+    var sorted = room.players.slice().sort(function (a, b) { return b.score - a.score; });
+    html += '<section class="card score-card">';
+    html += '<div class="card-head"><h2>Счёт</h2><span class="count">за все игры</span></div>';
+    html += '<ul class="score-list">';
+    sorted.forEach(function (p) {
+      var won = p.id === room.facts_winner_id;
+      html += '<li class="score-item' + (won ? ' is-winner' : '') + '">';
+      html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
+      html += '<span class="player-name">' + esc(p.name);
+      if (p.id === you.id) html += '<span class="you-tag">Ты</span>';
+      if (p.is_host) html += '<span class="host-tag">Хост</span>';
+      if (won) html += '<span class="winner-tag">победитель</span>';
+      html += '</span>';
+      if (plus[p.id]) html += '<span class="score-plus">+' + esc(plus[p.id]) + ' за игру</span>';
+      html += '<span class="score-total">' + esc(p.score) + ' ★</span>';
+      html += '</li>';
+    });
+    html += '</ul>';
+    var enoughPlayers = room.players.length >= room.min_players;
+    html += '<div class="result-actions">';
+    if (isHost) {
+      html += '<button type="button" class="btn primary big" data-action="start"' + (enoughPlayers ? '' : ' disabled') + '>Играть ещё</button>';
+      html += '<button type="button" class="btn secondary" data-action="to-lobby">В лобби</button>';
+    } else {
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока хост запустит новую игру.</span></div>';
+    }
+    html += '</div>';
+    if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?» или «Два факта и ложь».</p>';
+    html += '</section>';
+
+    html += '<section class="card facts-summary-card">';
+    html += '<div class="card-head"><h2>Карточки</h2><span class="count">' + esc((room.facts_summary || []).length) + '</span></div>';
+    html += factsSummaryHtml(room);
+    html += '</section>';
+
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
   //  Отрисовка и таймер                                                 //
   // ------------------------------------------------------------------ //
 
@@ -986,11 +1358,34 @@
       case 'voting': html = renderVoting(room); break;
       case 'spy_guess': html = renderGuess(room); break;
       case 'judging': html = renderJudging(room); break;
-      case 'result': html = renderResult(room); break;
+      case 'facts_writing': html = renderFactsWriting(room); break;
+      case 'facts_guessing': html = renderFactsGuessing(room); break;
+      case 'facts_reveal': html = renderFactsReveal(room); break;
+      case 'result':
+        html = room.mode === 'facts' ? renderFactsResult(room) : renderResult(room);
+        break;
       default:
         html = '<section class="card center-card"><h2>Неизвестная фаза</h2><p class="hint">Обнови страницу — возможно, сервер обновился.</p></section>';
     }
+    var active = document.activeElement;
+    var focusId = active && active.id && appEl.contains(active) &&
+      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA') ? active.id : null;
+    var selStart = null;
+    var selEnd = null;
+    if (focusId && typeof active.selectionStart === 'number') {
+      selStart = active.selectionStart;
+      selEnd = active.selectionEnd;
+    }
     appEl.innerHTML = html;
+    if (focusId) {
+      var again = $(focusId);
+      if (again) {
+        again.focus();
+        if (selStart != null) {
+          try { again.setSelectionRange(selStart, selEnd); } catch (e) { /* not a text input */ }
+        }
+      }
+    }
     tickTimer();
   }
 
@@ -1045,6 +1440,29 @@
       if (t && t.id === 'join-code') {
         var v = String(t.value || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
         if (v !== t.value) t.value = v;
+      } else if (t && t.classList && t.classList.contains('fact-input')) {
+        var draft = ensureFactsDraft();
+        if (draft) {
+          var idx = Number(t.getAttribute('data-idx'));
+          if (idx === 0 || idx === 1 || idx === 2) draft.claims[idx] = t.value;
+        }
+      }
+    });
+
+    appEl.addEventListener('change', function (ev) {
+      var t = ev.target;
+      if (!t || !t.classList || !t.classList.contains('fact-lie')) return;
+      var draft = ensureFactsDraft();
+      if (draft) draft.lie = Number(t.getAttribute('data-idx'));
+      var rows = appEl.querySelectorAll('.fact-row');
+      for (var i = 0; i < rows.length; i++) {
+        var radio = rows[i].querySelector('.fact-lie');
+        var on = radio === t;
+        rows[i].classList.toggle('is-lie', on);
+        var lab = rows[i].querySelector('.lie-toggle');
+        if (lab) lab.classList.toggle('selected', on);
+        var box = rows[i].querySelector('.lie-box');
+        if (box) box.textContent = on ? '✓' : '';
       }
     });
 

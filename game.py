@@ -1,6 +1,6 @@
-"""Логика игры «Кто шпион? Dota 2 edition».
+"""Логика настольных игр для компании: «Кто шпион?» и «Два факта и ложь».
 
-Правила раунда:
+Игра «Кто шпион?» (режим mode="spy"), правила раунда:
 - случайная тема из колоды достаётся всем мирным (название + описание);
 - один случайный игрок — шпион: он знает, что он шпион, но темы не видит;
 - первый спрашивающий выбирается случайно, но шпион может выпасть первым
@@ -14,7 +14,17 @@
   побеждает шпион;
 - очки: шпион +2 за победу, каждый мирный +1 за победу мирных.
 
-Тема расходуется навсегда: выпавшая тема помечается использованной в
+Игра «Два факта и ложь» (режим mode="facts"):
+- каждый игрок пишет о себе три утверждения про Dota 2: два правдивых и одно
+  ложное, и отмечает, какое именно — ложь (до 180 секунд);
+- авторы по очереди показывают свои тройки: остальные за 45 секунд угадывают,
+  какое утверждение ложное;
+- очки: +1 каждому, кто угадал ложь, и +1 автору за каждого, кто поверил
+  в ложь (выбрал правдивое утверждение); не успевшие не получают очков;
+- после всех авторов — итоги игры: побеждает тот, кто набрал больше всех
+  очков за игру; при равенстве — ничья.
+
+Темы «Шпиона» расходуются навсегда: выпавшая тема помечается использованной в
 JSON-файле и больше не выпадает ни в этой комнате, ни в новых комнатах,
 ни после перезапуска сервера. Комнаты и очки хранятся в памяти.
 """
@@ -37,7 +47,7 @@ from typing import Any, Callable
 from themes import THEMES
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -48,6 +58,18 @@ GUESS_SECONDS = 60
 JUDGE_SECONDS = 60
 GUESS_MAX_LEN = 60
 SPY_FIRST_SPEAKER_WEIGHT = 0.75  # шпион может говорить первым, но чуть реже мирного
+
+# «Два факта и ложь»
+MODES = ("spy", "facts")
+MODE_LABELS = {"spy": "Кто шпион?", "facts": "Два факта и ложь"}
+FACT_WRITE_SECONDS = 180
+FACT_GUESS_SECONDS = 45
+FACT_REVEAL_SECONDS = 45
+FACT_MAX_LEN = 120
+FACT_COUNT = 3
+
+FACT_PHASES = ("facts_writing", "facts_guessing", "facts_reveal")
+ACTIVE_PHASES = ("playing", "voting", "spy_guess", "judging") + FACT_PHASES
 NAME_MAX = 18
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 CODE_LEN = 4
@@ -87,7 +109,10 @@ class Room:
     code: str
     players: list[Player] = field(default_factory=list)
     host_id: str | None = None
-    phase: str = "lobby"  # lobby | playing | voting | spy_guess | judging | result
+    mode: str = "spy"  # spy | facts
+    # lobby | playing | voting | spy_guess | judging | result
+    #       | facts_writing | facts_guessing | facts_reveal | result
+    phase: str = "lobby"
     round_number: int = 0
     settings: dict[str, int] = field(default_factory=lambda: {"round_seconds": DEFAULT_ROUND_SECONDS})
     theme: dict[str, str] | None = None
@@ -106,6 +131,13 @@ class Room:
     spy_guess_correct: bool | None = None
     judge_votes: dict[str, bool] = field(default_factory=dict)
     round_points: dict[str, int] = field(default_factory=dict)
+    # «Два факта и ложь»: автор -> {"claims": [3 строки], "lie": индекс лжи}
+    facts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    facts_order: list[str] = field(default_factory=list)
+    facts_index: int = 0
+    # автор -> {кто угадывал: индекс выбранного утверждения}
+    fact_guesses: dict[str, dict[str, int]] = field(default_factory=dict)
+    facts_winner_id: str | None = None
     notice: str = ""
     updated_at: float = 0.0
 
@@ -262,7 +294,7 @@ class GameStore:
             now = self._now()
             room = self._get_room_locked(code)
             self._tick_locked(room, now)
-            if room.phase in ("playing", "voting", "spy_guess", "judging"):
+            if room.phase in ACTIVE_PHASES:
                 raise GameError("Игра уже идёт — дождитесь конца раунда.", 409, "conflict")
             if any(p.name.casefold() == clean.casefold() for p in room.players):
                 raise GameError("Это имя уже занято в комнате — выбери другое.", 409, "name_taken")
@@ -306,6 +338,27 @@ class GameStore:
             room.updated_at = now
             return self._serialize_locked(room, player.id, now)
 
+    def set_mode(self, code: Any, player_id: Any, token: Any, mode: Any) -> dict[str, Any]:
+        """Хост выбирает игру в лобби: «Кто шпион?» или «Два факта и ложь»."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            self._require_host(room, player)
+            if room.phase != "lobby":
+                raise GameError("Игру можно выбрать только в лобби.", 409, "conflict")
+            if not isinstance(mode, str) or mode not in MODES:
+                raise GameError("Неизвестная игра.", 400, "bad_request")
+            if mode != room.mode:
+                room.mode = mode
+                room.round_number = 0
+                for p in room.players:
+                    p.score = 0
+                room.notice = ""
+                room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
     def start_round(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
@@ -320,6 +373,9 @@ class GameStore:
                     f"Нужно минимум {MIN_PLAYERS} игрока, а сейчас {len(room.players)}. Позови друзей!",
                     409, "not_enough_players",
                 )
+            if room.mode == "facts":
+                self._start_facts_locked(room, now)
+                return self._serialize_locked(room, player.id, now)
             available = self._available_themes_locked()
             if not available:
                 raise GameError(
@@ -452,6 +508,67 @@ class GameStore:
             self._maybe_resolve_judging_locked(room, now)
             return self._serialize_locked(room, player.id, now)
 
+    # ------------------------------------------------------------------ #
+    #  «Два факта и ложь»                                                 #
+    # ------------------------------------------------------------------ #
+
+    def submit_facts(self, code: Any, player_id: Any, token: Any, claims: Any, lie: Any) -> dict[str, Any]:
+        """Игрок присылает три утверждения о себе и номер того, которое является ложью."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "facts_writing":
+                raise GameError("Сейчас не время писать факты.", 409, "conflict")
+            if player.id not in room.participants:
+                raise GameError("Ты не участвуешь в этой игре.", 403, "forbidden")
+            clean = self._norm_claims(claims)
+            if isinstance(lie, bool) or not isinstance(lie, int) or not (0 <= lie < FACT_COUNT):
+                raise GameError("Отметь, какое из трёх утверждений — ложь.", 400, "bad_request")
+            room.facts[player.id] = {"claims": clean, "lie": lie}
+            room.updated_at = now
+            parts = self._facts_participants_locked(room)
+            if parts and all(pid in room.facts for pid in parts):
+                self._begin_facts_guessing_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
+    def guess_lie(self, code: Any, player_id: Any, token: Any, index: Any) -> dict[str, Any]:
+        """Участник (не автор) выбирает, какое из трёх утверждений автора — ложь."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "facts_guessing":
+                raise GameError("Сейчас не время угадывать ложь.", 409, "conflict")
+            author_id = self._fact_author_id_locked(room)
+            if author_id is None or author_id not in room.facts:
+                raise GameError("Сейчас нечего угадывать.", 409, "conflict")
+            if player.id == author_id:
+                raise GameError("Свои факты не угадывают — это делают остальные.", 403, "forbidden")
+            if player.id not in room.participants:
+                raise GameError("Угадывать ложь могут только участники игры.", 403, "forbidden")
+            if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < FACT_COUNT):
+                raise GameError("Выбери одно из трёх утверждений.", 400, "bad_request")
+            room.fact_guesses.setdefault(author_id, {})[player.id] = index
+            room.updated_at = now
+            self._maybe_reveal_fact_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
+    def next_fact(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
+        """Хост открывает следующую карточку после разоблачения (или завершает игру)."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            self._require_host(room, player)
+            if room.phase != "facts_reveal":
+                raise GameError("Сейчас не время переходить к следующему факту.", 409, "conflict")
+            self._advance_fact_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
     def to_lobby(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
@@ -475,9 +592,11 @@ class GameStore:
             player = self._auth_locked(room, player_id, token)
             pid = player.id
             leaver_name = player.name
-            active = room.phase in ("playing", "voting", "spy_guess", "judging")
-            was_spy = pid == room.spy_id if active else False
+            active = room.phase in ACTIVE_PHASES
+            was_facts = room.phase in FACT_PHASES
+            was_spy = pid == room.spy_id if active and not was_facts else False
             was_participant = pid in room.participants
+            was_current_fact_author = was_facts and self._fact_author_id_locked(room) == pid
 
             # Убираем игрока из списков и голосов
             room.players = [p for p in room.players if p.id != pid]
@@ -492,13 +611,39 @@ class GameStore:
                     room.turn_index %= len(room.order)
             if pid in room.participants:
                 room.participants.remove(pid)
+            room.facts.pop(pid, None)
+            room.fact_guesses.pop(pid, None)
+            for author_guesses in room.fact_guesses.values():
+                author_guesses.pop(pid, None)
+            if pid in room.facts_order:
+                fidx = room.facts_order.index(pid)
+                room.facts_order.remove(pid)
+                if fidx < room.facts_index:
+                    room.facts_index -= 1
             if not room.players:
                 self._rooms.pop(room.code, None)
                 return {"left": True, "closed": True}
             if room.host_id == pid:
                 room.host_id = room.players[0].id
 
-            if active:
+            if active and was_facts:
+                if len(room.players) < MIN_PLAYERS:
+                    self._clear_round_locked(room)
+                    room.phase = "lobby"
+                    room.notice = f"Игра отменена: игроков осталось меньше {MIN_PLAYERS}."
+                elif room.phase == "facts_writing":
+                    parts = self._facts_participants_locked(room)
+                    if parts and all(x in room.facts for x in parts):
+                        self._begin_facts_guessing_locked(room, now)
+                elif room.phase == "facts_guessing":
+                    if was_current_fact_author or self._fact_author_id_locked(room) not in room.facts:
+                        self._start_fact_turn_locked(room, room.facts_index, now)
+                    else:
+                        self._maybe_reveal_fact_locked(room, now)
+                elif room.phase == "facts_reveal" and was_current_fact_author:
+                    # автор выбыл уже на разоблачении: его слот в facts_order указывает на следующего
+                    self._start_fact_turn_locked(room, room.facts_index, now)
+            elif active:
                 if was_spy:
                     self._finish_round_locked(
                         room, "civilians", f"Шпион ({leaver_name}) покинул игру — победа мирных!", now,
@@ -644,6 +789,188 @@ class GameStore:
         room.spy_guess_correct = None
         room.judge_votes = {}
         room.round_points = {}
+        room.facts = {}
+        room.facts_order = []
+        room.facts_index = 0
+        room.fact_guesses = {}
+        room.facts_winner_id = None
+
+    # ------------------------------------------------------------------ #
+    #  «Два факта и ложь»: внутренние помощники                           #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _plural_points(n: int) -> str:
+        n = abs(n) % 100
+        if 11 <= n <= 14:
+            return "очков"
+        n %= 10
+        if n == 1:
+            return "очко"
+        if 2 <= n <= 4:
+            return "очка"
+        return "очков"
+
+    @staticmethod
+    def _norm_claims(claims: Any) -> list[str]:
+        if not isinstance(claims, list) or len(claims) != FACT_COUNT:
+            raise GameError("Нужно ровно три утверждения.", 400, "bad_request")
+        out: list[str] = []
+        for raw in claims:
+            if not isinstance(raw, str):
+                raise GameError("Каждое утверждение должно быть текстом.", 400, "bad_request")
+            text = " ".join(raw.split())
+            if not text:
+                raise GameError("Заполни все три утверждения.", 400, "bad_request")
+            if len(text) > FACT_MAX_LEN:
+                raise GameError(
+                    f"Утверждение слишком длинное — максимум {FACT_MAX_LEN} символов.",
+                    400, "bad_request",
+                )
+            out.append(text)
+        if len({c.casefold() for c in out}) != FACT_COUNT:
+            raise GameError("Все три утверждения должны отличаться.", 400, "bad_request")
+        return out
+
+    @staticmethod
+    def _facts_participants_locked(room: Room) -> list[str]:
+        return [pid for pid in room.participants if room.player(pid) is not None]
+
+    def _fact_author_id_locked(self, room: Room) -> str | None:
+        if 0 <= room.facts_index < len(room.facts_order):
+            return room.facts_order[room.facts_index]
+        return None
+
+    def _fact_guessers_locked(self, room: Room, author_id: str) -> list[str]:
+        """Все участники игры, кроме автора текущей карточки."""
+        return [
+            p.id for p in room.players
+            if p.id != author_id and p.id in room.participants
+        ]
+
+    def _valid_fact_index_locked(self, room: Room, start: int) -> int | None:
+        i = max(0, start)
+        while i < len(room.facts_order):
+            aid = room.facts_order[i]
+            if room.player(aid) is not None and aid in room.facts:
+                return i
+            i += 1
+        return None
+
+    def _start_facts_locked(self, room: Room, now: float) -> None:
+        self._clear_round_locked(room)
+        room.round_number += 1
+        room.notice = ""
+        room.participants = [p.id for p in room.players]
+        room.phase = "facts_writing"
+        room.started_at = now
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _begin_facts_guessing_locked(self, room: Room, now: float) -> None:
+        order = [pid for pid in self._facts_participants_locked(room) if pid in room.facts]
+        self._rng.shuffle(order)
+        room.facts_order = order
+        room.facts_index = 0
+        room.fact_guesses = {pid: {} for pid in order}
+        if not order:
+            room.phase = "result"
+            room.winner = "draw"
+            room.facts_winner_id = None
+            room.result_reason = "Никто не успел написать факты — игра без результата."
+            room.updated_at = now
+            return
+        self._start_fact_turn_locked(room, 0, now)
+
+    def _start_fact_turn_locked(self, room: Room, start: int, now: float) -> None:
+        idx = self._valid_fact_index_locked(room, start)
+        if idx is None:
+            self._finish_facts_game_locked(room, now)
+            return
+        room.facts_index = idx
+        room.phase = "facts_guessing"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _advance_fact_locked(self, room: Room, now: float) -> None:
+        self._start_fact_turn_locked(room, room.facts_index + 1, now)
+
+    def _maybe_reveal_fact_locked(self, room: Room, now: float, timed_out: bool = False) -> None:
+        if room.phase != "facts_guessing":
+            return
+        author_id = self._fact_author_id_locked(room)
+        if author_id is None or author_id not in room.facts or room.player(author_id) is None:
+            self._start_fact_turn_locked(room, room.facts_index, now)
+            return
+        guessers = self._fact_guessers_locked(room, author_id)
+        guesses = room.fact_guesses.get(author_id, {})
+        if timed_out or all(gid in guesses for gid in guessers):
+            self._reveal_fact_locked(room, now)
+
+    def _reveal_fact_locked(self, room: Room, now: float) -> None:
+        author_id = self._fact_author_id_locked(room)
+        if author_id is None or author_id not in room.facts:
+            self._advance_fact_locked(room, now)
+            return
+        fact = room.facts[author_id]
+        lie = fact["lie"]
+        guessers = self._fact_guessers_locked(room, author_id)
+        raw = room.fact_guesses.get(author_id, {})
+        guesses = {
+            gid: raw[gid] for gid in guessers
+            if gid in raw and isinstance(raw[gid], int) and 0 <= raw[gid] < FACT_COUNT
+        }
+        room.fact_guesses[author_id] = guesses
+        points: dict[str, int] = {}
+        for gid, idx in guesses.items():
+            if idx == lie:
+                points[gid] = points.get(gid, 0) + 1
+            else:
+                points[author_id] = points.get(author_id, 0) + 1
+        for pid, pts in points.items():
+            p = room.player(pid)
+            if p is not None and pts:
+                p.score += pts
+                room.round_points[pid] = room.round_points.get(pid, 0) + pts
+        room.phase = "facts_reveal"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _finish_facts_game_locked(self, room: Room, now: float) -> None:
+        room.phase = "result"
+        room.phase_started_at = 0.0
+        parts = self._facts_participants_locked(room)
+        game_points = {pid: room.round_points.get(pid, 0) for pid in parts}
+        best = max(game_points.values()) if game_points else 0
+        leaders = [pid for pid in parts if game_points.get(pid, 0) == best and best > 0]
+        if not leaders:
+            room.facts_winner_id = None
+            room.winner = "draw"
+            room.result_reason = "Никто не набрал очков — ничья!"
+        elif len(leaders) == 1:
+            room.facts_winner_id = leaders[0]
+            room.winner = leaders[0]
+            name = self._player_name(room, leaders[0])
+            room.result_reason = f"Победил {name}: {best} {self._plural_points(best)} за игру!"
+        else:
+            room.facts_winner_id = None
+            room.winner = "draw"
+            names = ", ".join(self._player_name(room, pid) for pid in leaders)
+            room.result_reason = (
+                f"Ничья: {names} — по {best} {self._plural_points(best)} за игру!"
+            )
+        room.updated_at = now
+
+    def _facts_writing_timeout_locked(self, room: Room, now: float) -> None:
+        parts = self._facts_participants_locked(room)
+        if any(pid in room.facts for pid in parts):
+            self._begin_facts_guessing_locked(room, now)
+            return
+        room.phase = "result"
+        room.winner = "draw"
+        room.facts_winner_id = None
+        room.result_reason = "Никто не успел написать факты — игра без результата."
+        room.updated_at = now
 
     # ------------------------------------------------------------------ #
     #  Таймеры и переходы фаз                                             #
@@ -662,6 +989,15 @@ class GameStore:
         elif room.phase == "judging":
             if now - room.phase_started_at >= JUDGE_SECONDS:
                 self._maybe_resolve_judging_locked(room, now, timed_out=True)
+        elif room.phase == "facts_writing":
+            if now - room.phase_started_at >= FACT_WRITE_SECONDS:
+                self._facts_writing_timeout_locked(room, now)
+        elif room.phase == "facts_guessing":
+            if now - room.phase_started_at >= FACT_GUESS_SECONDS:
+                self._maybe_reveal_fact_locked(room, now, timed_out=True)
+        elif room.phase == "facts_reveal":
+            if now - room.phase_started_at >= FACT_REVEAL_SECONDS:
+                self._advance_fact_locked(room, now)
 
     def _begin_voting_locked(self, room: Room, now: float) -> None:
         room.phase = "voting"
@@ -794,9 +1130,17 @@ class GameStore:
             remaining_ms = int(max(0.0, GUESS_SECONDS - (now - room.phase_started_at)) * 1000)
         elif phase == "judging":
             remaining_ms = int(max(0.0, JUDGE_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "facts_writing":
+            remaining_ms = int(max(0.0, FACT_WRITE_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "facts_guessing":
+            remaining_ms = int(max(0.0, FACT_GUESS_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "facts_reveal":
+            remaining_ms = int(max(0.0, FACT_REVEAL_SECONDS - (now - room.phase_started_at)) * 1000)
 
         out: dict[str, Any] = {
             "code": room.code,
+            "mode": room.mode,
+            "mode_label": MODE_LABELS.get(room.mode, ""),
             "phase": phase,
             "round_number": room.round_number,
             "host_id": room.host_id,
@@ -828,6 +1172,25 @@ class GameStore:
             "judge_voted_ids": [],
             "judge_votes": [],
             "round_points": [],
+            "facts_total": 0,
+            "facts_submitted_ids": [],
+            "facts_submitted_count": 0,
+            "fact_constraints": {"write_seconds": FACT_WRITE_SECONDS, "guess_seconds": FACT_GUESS_SECONDS,
+                                 "reveal_seconds": FACT_REVEAL_SECONDS, "max_len": FACT_MAX_LEN,
+                                 "count": FACT_COUNT},
+            "fact_author_id": None,
+            "fact_author_name": None,
+            "fact_claims": [],
+            "fact_lie": None,
+            "fact_number": 0,
+            "fact_authors_total": 0,
+            "fact_total": 0,
+            "fact_guessed_ids": [],
+            "fact_guessed_count": 0,
+            "fact_guesses": [],
+            "fact_turn_points": [],
+            "facts_winner_id": None,
+            "facts_summary": [],
             "themes_left": len(self._available_themes_locked()),
             "themes_total": len(self._themes),
         }
@@ -839,6 +1202,9 @@ class GameStore:
             "voted_for": None,
             "judge_vote": None,
             "theme": None,
+            "facts": None,
+            "fact_guess": None,
+            "fact_lie": None,
         }
 
         if phase == "playing":
@@ -862,6 +1228,51 @@ class GameStore:
             out["judge_no_count"] = sum(1 for pid in judges if room.judge_votes.get(pid) is False)
             if viewer and viewer.id in judges:
                 you["judge_vote"] = room.judge_votes.get(viewer.id)
+        elif phase == "facts_writing":
+            parts = self._facts_participants_locked(room)
+            out["facts_total"] = len(parts)
+            out["facts_submitted_ids"] = [pid for pid in parts if pid in room.facts]
+            out["facts_submitted_count"] = len(out["facts_submitted_ids"])
+            if viewer and viewer.id in room.facts:
+                mine = room.facts[viewer.id]
+                you["facts"] = {"claims": list(mine["claims"]), "lie": mine["lie"]}
+        elif phase in ("facts_guessing", "facts_reveal"):
+            author_id = self._fact_author_id_locked(room)
+            fact = room.facts.get(author_id) if author_id else None
+            if author_id and fact:
+                out["fact_author_id"] = author_id
+                out["fact_author_name"] = self._player_name(room, author_id)
+                out["fact_claims"] = list(fact["claims"])
+                out["fact_number"] = room.facts_index + 1
+                out["fact_authors_total"] = len(room.facts_order)
+                guessers = self._fact_guessers_locked(room, author_id)
+                raw = room.fact_guesses.get(author_id, {})
+                out["fact_total"] = len(guessers)
+                out["fact_guessed_ids"] = [gid for gid in guessers if gid in raw]
+                out["fact_guessed_count"] = len(out["fact_guessed_ids"])
+                if viewer and viewer.id == author_id:
+                    you["fact_lie"] = fact["lie"]
+                if viewer and viewer.id in guessers:
+                    you["fact_guess"] = raw.get(viewer.id)
+                if phase == "facts_reveal":
+                    out["fact_lie"] = fact["lie"]
+                    names = {p.id: p.name for p in room.players}
+                    out["fact_guesses"] = [
+                        {"voter_id": gid, "voter_name": names.get(gid, "—"),
+                         "guess": idx, "correct": idx == fact["lie"]}
+                        for gid, idx in raw.items() if gid in names
+                    ]
+                    turn_points: dict[str, int] = {}
+                    for gid, idx in raw.items():
+                        if gid not in names:
+                            continue
+                        if idx == fact["lie"]:
+                            turn_points[gid] = turn_points.get(gid, 0) + 1
+                        else:
+                            turn_points[author_id] = turn_points.get(author_id, 0) + 1
+                    out["fact_turn_points"] = [
+                        {"id": pid, "points": pts} for pid, pts in turn_points.items() if pts
+                    ]
 
         # Роль и тема — только для себя и только пока раунд не раскрыт.
         if phase in ("playing", "voting", "spy_guess", "judging") and viewer:
@@ -872,7 +1283,33 @@ class GameStore:
                 you["role"] = "civilian"
                 you["theme"] = dict(room.theme) if room.theme else None
 
-        if phase == "result":
+        if phase == "result" and room.mode == "facts":
+            names = {p.id: p.name for p in room.players}
+            out["winner"] = room.winner
+            out["result_reason"] = room.result_reason
+            out["facts_winner_id"] = room.facts_winner_id
+            summary: list[dict[str, Any]] = []
+            for aid in room.facts_order:
+                if aid not in names or aid not in room.facts:
+                    continue
+                fact = room.facts[aid]
+                raw = room.fact_guesses.get(aid, {})
+                glist = [
+                    {"voter_id": gid, "voter_name": names.get(gid, "—"), "guess": idx,
+                     "correct": idx == fact["lie"]}
+                    for gid, idx in raw.items() if gid in names
+                ]
+                summary.append({
+                    "author_id": aid, "author_name": names[aid],
+                    "claims": list(fact["claims"]), "lie": fact["lie"],
+                    "guesses": glist,
+                })
+            out["facts_summary"] = summary
+            out["round_points"] = [
+                {"id": p.id, "points": room.round_points[p.id]}
+                for p in room.players if room.round_points.get(p.id)
+            ]
+        elif phase == "result":
             out["accused_id"] = room.accused_id
             out["theme"] = dict(room.theme) if room.theme else None
             out["spy_id"] = room.spy_id

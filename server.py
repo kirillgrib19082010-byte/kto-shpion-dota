@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from game import APP_NAME, VERSION, GameError, GameStore
+from game import APP_NAME, MODE_LABELS, MODES, VERSION, GameError, GameStore
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -51,6 +51,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
 
 ACTION_ROUTES = {
     "/api/settings",
+    "/api/mode",
     "/api/start",
     "/api/turn",
     "/api/vote-start",
@@ -58,6 +59,9 @@ ACTION_ROUTES = {
     "/api/vote-finish",
     "/api/guess",
     "/api/judge",
+    "/api/facts",
+    "/api/lie",
+    "/api/facts-next",
     "/api/to-lobby",
     "/api/leave",
 }
@@ -185,6 +189,7 @@ class GameRequestHandler(BaseHTTPRequestHandler):
                     "lan_urls": _lan_urls(port),
                     "themes_total": store.themes_total,
                     "themes_left": store.themes_left(),
+                    "modes": [{"id": m, "label": MODE_LABELS[m]} for m in MODES],
                 })
                 return
             if path == "/api/state":
@@ -245,6 +250,8 @@ class GameRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             state = store.update_settings(code, player_id, token, data.get("round_seconds"))
+        elif path == "/api/mode":
+            state = store.set_mode(code, player_id, token, data.get("mode"))
         elif path == "/api/start":
             state = store.start_round(code, player_id, token)
         elif path == "/api/turn":
@@ -259,6 +266,12 @@ class GameRequestHandler(BaseHTTPRequestHandler):
             state = store.guess_theme(code, player_id, token, data.get("guess"))
         elif path == "/api/judge":
             state = store.judge_guess(code, player_id, token, data.get("correct"))
+        elif path == "/api/facts":
+            state = store.submit_facts(code, player_id, token, data.get("claims"), data.get("lie"))
+        elif path == "/api/lie":
+            state = store.guess_lie(code, player_id, token, data.get("index"))
+        elif path == "/api/facts-next":
+            state = store.next_fact(code, player_id, token)
         elif path == "/api/to-lobby":
             state = store.to_lobby(code, player_id, token)
         elif path == "/api/leave":
