@@ -29,6 +29,12 @@ from game import (  # noqa: E402
     SPY_FIRST_SPEAKER_WEIGHT,
     USED_THEMES_ENV,
     VOTING_SECONDS,
+    WHOAMI_GUESS_SECONDS,
+    WHOAMI_MAX_LEN,
+    WHOAMI_POINTS_GUESSER,
+    WHOAMI_POINTS_OTHERS,
+    WHOAMI_SUBMIT_SECONDS,
+    WHOAMI_VOTE_SECONDS,
     GameError,
     GameStore,
     Player,
@@ -1362,18 +1368,25 @@ class FactsModeTests(unittest.TestCase):
     # ------------------------------------------------------------------ #
 
     def test_modes_constant_and_default(self) -> None:
-        self.assertEqual(MODES, ("spy", "facts"))
+        self.assertEqual(MODES, ("spy", "facts", "whoami"))
         store, _ = make_store()
         code, players = make_room(store, 3)
         st = store.get_state(code, players[0]["id"], players[0]["token"])
         self.assertEqual(st["mode"], "spy")
         self.assertEqual(st["mode_label"], "Кто шпион?")
-        # поля «Двух фактов» в режиме шпиона пустые и не раскрывают ничего лишнего
+        # поля «Двух фактов» и «Кто я?» в режиме шпиона пустые и не раскрывают ничего лишнего
         self.assertEqual(st["fact_claims"], [])
         self.assertIsNone(st["fact_author_id"])
         self.assertIsNone(st["fact_lie"])
         self.assertIsNone(st["you"]["facts"])
         self.assertEqual(st["facts_summary"], [])
+        self.assertEqual(st["whoami_candidates"], [])
+        self.assertIsNone(st["whoami_guesser_id"])
+        self.assertIsNone(st["whoami_identity_text"])
+        self.assertIsNone(st["you"]["is_whoami_guesser"])
+        self.assertIsNone(st["you"]["whoami_candidate"])
+        self.assertIsNone(st["you"]["whoami_vote"])
+        self.assertEqual(st["whoami_votes"], [])
 
     def test_set_mode_only_host_and_only_lobby(self) -> None:
         store, _ = make_store()
@@ -2013,6 +2026,756 @@ class FactsModeTests(unittest.TestCase):
             store.join_room(code, "Late")
         self.assertEqual(ctx.exception.code, "conflict")
         self.assertEqual(len(store._rooms[code].players), 3)
+
+
+def start_whoami(store: GameStore, code: str, players: list[dict], *, switch_mode: bool = True) -> dict:
+    """Переключает комнату в «Кто я?» и запускает игру."""
+    if switch_mode:
+        store.set_mode(code, players[0]["id"], players[0]["token"], "whoami")
+    return store.start_round(code, players[0]["id"], players[0]["token"])
+
+
+def whoami_players(players: list[dict], guesser_id: str) -> tuple[dict, list[dict]]:
+    """Возвращает (отгадывающий, остальные участники)."""
+    guesser = next(p for p in players if p["id"] == guesser_id)
+    return guesser, [p for p in players if p["id"] != guesser_id]
+
+
+def submit_candidates(store: GameStore, code: str, players: list[dict], texts: dict[str, str]) -> dict:
+    """Участники из texts (id -> текст) предлагают свои варианты; возвращает последнее состояние."""
+    st: dict = {}
+    for p in players:
+        if p["id"] in texts:
+            st = store.submit_whoami_candidate(code, p["id"], p["token"], texts[p["id"]])
+    return st
+
+
+class WhoamiModeTests(unittest.TestCase):
+    def _whoami_room(self, count: int = 3, guesser_index: int = 0):
+        # ScriptedRng.choice для игроков возвращает players[spy_index % len]:
+        # guesser_index=0 — отгадывает первый игрок (хост), 1 — второй и т.д.
+        rng = ScriptedRng(theme_index=0, spy_index=guesser_index, random_value=0.0)
+        store, clock = make_store(rng=rng)
+        code, players = make_room(store, count)
+        start_whoami(store, code, players)
+        return store, clock, code, players, rng
+
+    # ------------------------------------------------------------------ #
+    #  Выбор игры в лобби                                                 #
+    # ------------------------------------------------------------------ #
+
+    def test_set_mode_whoami_host_only_lobby_and_switching(self) -> None:
+        store, _ = make_store()
+        code, players = make_room(store, 3)
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, players[1]["id"], players[1]["token"], "whoami")
+        self.assertEqual(ctx.exception.code, "forbidden")
+        for bad in ("", "WHOAMI", "who-am-i", None, 3, ["whoami"], "spies"):
+            with self.assertRaises(GameError) as ctx:
+                store.set_mode(code, players[0]["id"], players[0]["token"], bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad)
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "whoami")
+        self.assertEqual(st["mode"], "whoami")
+        self.assertEqual(st["mode_label"], "Кто я?")
+        self.assertEqual(st["phase"], "lobby")
+        # та же игра повторно — без сброса очков
+        room = store._rooms[code]
+        room.players[0].score = 4
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "whoami")
+        self.assertEqual(st["players"][0]["score"], 4)
+        # смена игры сбрасывает очки и номер раунда
+        room.round_number = 3
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "facts")
+        self.assertEqual(st["mode"], "facts")
+        self.assertEqual(st["players"][0]["score"], 0)
+        self.assertEqual(room.round_number, 0)
+        store.set_mode(code, players[0]["id"], players[0]["token"], "whoami")
+        start_whoami(store, code, players, switch_mode=False)
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, players[0]["id"], players[0]["token"], "spy")
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, players[0]["id"], players[0]["token"], "facts")
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    # ------------------------------------------------------------------ #
+    #  Старт и предложение вариантов                                      #
+    # ------------------------------------------------------------------ #
+
+    def test_whoami_start_host_only_players_and_privacy(self) -> None:
+        store, clock = make_store(rng=ScriptedRng(theme_index=0, spy_index=0))
+        code, players = make_room(store, 2)
+        store.set_mode(code, players[0]["id"], players[0]["token"], "whoami")
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(ctx.exception.code, "not_enough_players")
+        code2, players2 = make_room(store, 3, prefix="Q")
+        store.set_mode(code2, players2[0]["id"], players2[0]["token"], "whoami")
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code2, players2[1]["id"], players2[1]["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.start_round(code2, players2[0]["id"], players2[0]["token"])
+        self.assertEqual(st["phase"], "whoami_submit")
+        self.assertEqual(st["round_number"], 1)
+        self.assertEqual(st["whoami_guesser_id"], players2[0]["id"])
+        self.assertEqual(st["whoami_guesser_name"], "Q0")
+        self.assertTrue(st["you"]["is_whoami_guesser"])
+        self.assertEqual(st["whoami_candidates"], [])
+        self.assertEqual(st["whoami_suggesters_total"], 2)
+        self.assertEqual(st["whoami_submitted_count"], 0)
+        self.assertEqual(st["whoami_submitted_ids"], [])
+        self.assertEqual(st["whoami_constraints"]["max_len"], WHOAMI_MAX_LEN)
+        self.assertEqual(st["whoami_constraints"]["submit_seconds"], WHOAMI_SUBMIT_SECONDS)
+        self.assertEqual(st["whoami_constraints"]["vote_seconds"], WHOAMI_VOTE_SECONDS)
+        self.assertEqual(st["whoami_constraints"]["guess_seconds"], WHOAMI_GUESS_SECONDS)
+        self.assertEqual(st["whoami_constraints"]["points_guesser"], WHOAMI_POINTS_GUESSER)
+        self.assertEqual(st["whoami_constraints"]["points_others"], WHOAMI_POINTS_OTHERS)
+        # темы не расходуются, шпионских и фактовых полей нет
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))
+        self.assertEqual(store.used_theme_ids(), [])
+        self.assertIsNone(st["you"]["role"])
+        self.assertIsNone(st["theme"])
+        self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["spy_name"])
+        self.assertEqual(st["votes"], [])
+        self.assertEqual(st["facts_summary"], [])
+        self.assertIsNone(st["you"]["facts"])
+        self.assertEqual(st["winner"], None)
+        # остальные видят, кто отгадывает, но не видят ничего лишнего
+        for p in players2[1:]:
+            ost = store.get_state(code2, p["id"], p["token"])
+            self.assertFalse(ost["you"]["is_whoami_guesser"])
+            self.assertEqual(ost["whoami_guesser_id"], players2[0]["id"])
+            self.assertEqual(ost["whoami_guesser_name"], "Q0")
+            self.assertIsNone(ost["you"]["whoami_candidate"])
+            self.assertIsNone(ost["you"]["whoami_vote"])
+            self.assertIsNone(ost["whoami_identity_text"])
+            self.assertEqual(ost["whoami_candidates"], [])
+        # начать игру может только хост
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code2, players2[1]["id"], players2[1]["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        self.assertEqual(len(store.used_theme_ids()), 0)
+
+    def test_whoami_submit_validation_duplicates_and_overwrite(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(3, guesser_index=0)
+        guesser, (s1, s2) = whoami_players(players, players[0]["id"])
+        # в лобби предлагать варианты рано
+        code_l, players_l = make_room(store, 3, prefix="L")
+        store.set_mode(code_l, players_l[0]["id"], players_l[0]["token"], "whoami")
+        with self.assertRaises(GameError) as ctx:
+            store.submit_whoami_candidate(code_l, players_l[1]["id"], players_l[1]["token"], "Пудж")
+        self.assertEqual(ctx.exception.code, "conflict")
+        # отгадывающий варианты не предлагает
+        with self.assertRaises(GameError) as ctx:
+            store.submit_whoami_candidate(code, guesser["id"], guesser["token"], "Пудж")
+        self.assertEqual(ctx.exception.code, "forbidden")
+        # валидация текста
+        for bad in (None, 42, ["Пудж"], {"text": "Пудж"}, "", "   ", "\n\t", "x" * (WHOAMI_MAX_LEN + 1)):
+            with self.assertRaises(GameError) as ctx:
+                store.submit_whoami_candidate(code, s1["id"], s1["token"], bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad)
+        # пробелы и переводы строк схлопываются, лишние управляющие символы убираются
+        st = store.submit_whoami_candidate(code, s1["id"], s1["token"], "  \n Пудж \t мясник  ")
+        self.assertEqual(st["phase"], "whoami_submit")
+        self.assertEqual(st["whoami_candidates"], [{"id": s1["id"], "text": "Пудж мясник", "author_name": "P1"}])
+        self.assertEqual(st["you"]["whoami_candidate"], "Пудж мясник")
+        self.assertEqual(st["whoami_submitted_count"], 1)
+        self.assertEqual(st["whoami_submitted_ids"], [s1["id"]])
+        self.assertIsNone(st["you"]["whoami_vote"])
+        # чужой вариант не раскрывается как свой
+        ost = store.get_state(code, s2["id"], s2["token"])
+        self.assertIsNone(ost["you"]["whoami_candidate"])
+        self.assertEqual(ost["whoami_submitted_ids"], [s1["id"]])
+        self.assertEqual(ost["whoami_submitted_count"], 1)
+        # ровно максимум символов — можно
+        exact = "Я" * WHOAMI_MAX_LEN
+        st = store.submit_whoami_candidate(code, s1["id"], s1["token"], exact)
+        self.assertEqual(st["you"]["whoami_candidate"], exact)
+        # свой вариант можно переписать, пока не все прислали (id автора не меняется)
+        st = store.submit_whoami_candidate(code, s1["id"], s1["token"], "Пудж")
+        self.assertEqual(st["whoami_candidates"], [{"id": s1["id"], "text": "Пудж", "author_name": "P1"}])
+        self.assertEqual(st["whoami_submitted_count"], 1)
+        # дубликат (без учёта регистра и ё/е) от другого игрока не принимается
+        with self.assertRaises(GameError) as ctx:
+            store.submit_whoami_candidate(code, s2["id"], s2["token"], "пудж")
+        self.assertEqual(ctx.exception.code, "bad_request")
+        # дубликат с ё/е — тоже
+        store2, _, code2, players2, _ = self._whoami_room(3, guesser_index=0)
+        store2.submit_whoami_candidate(code2, players2[1]["id"], players2[1]["token"], "Тётка")
+        with self.assertRaises(GameError) as ctx:
+            store2.submit_whoami_candidate(code2, players2[2]["id"], players2[2]["token"], "тетка")
+        self.assertEqual(ctx.exception.code, "bad_request")
+        # как только прислали все, начинается голосование
+        st = store.submit_whoami_candidate(code, s2["id"], s2["token"], "Тётка")
+        self.assertEqual(st["phase"], "whoami_vote")
+        self.assertEqual([c["text"] for c in st["whoami_candidates"]], ["Пудж", "Тётка"])
+        self.assertEqual(st["whoami_submitted_count"], 0)
+        self.assertIsNone(st["you"]["whoami_candidate"])
+        # в фазе голосования варианты уже не меняют
+        with self.assertRaises(GameError) as ctx:
+            store.submit_whoami_candidate(code, s1["id"], s1["token"], "Лион")
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    # ------------------------------------------------------------------ #
+    #  Голосование, приватность и отгадывание                             #
+    # ------------------------------------------------------------------ #
+
+    def test_whoami_vote_privacy_and_correct_guess(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(4, guesser_index=0)
+        guesser, others = whoami_players(players, players[0]["id"])
+        s1, s2, s3 = others
+        texts = {s1["id"]: "Пудж", s2["id"]: "Лион", s3["id"]: "Антимаг"}
+        st = submit_candidates(store, code, players, texts)
+        self.assertEqual(st["phase"], "whoami_vote")
+        self.assertEqual([c["text"] for c in st["whoami_candidates"]], ["Пудж", "Лион", "Антимаг"])
+        self.assertEqual([c["id"] for c in st["whoami_candidates"]], [s1["id"], s2["id"], s3["id"]])
+        self.assertEqual([c["author_name"] for c in st["whoami_candidates"]], ["P1", "P2", "P3"])
+        self.assertIsNone(st["whoami_identity_text"])
+        self.assertEqual(st["whoami_suggesters_total"], 3)
+        # отгадывающий не голосует
+        with self.assertRaises(GameError) as ctx:
+            store.vote_whoami(code, guesser["id"], guesser["token"], s2["id"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        # голос только за существующий вариант из списка
+        for bad in (None, "", "нет-такого", 1, [s2["id"]], s1["token"]):
+            with self.assertRaises(GameError) as ctx:
+                store.vote_whoami(code, s1["id"], s1["token"], bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad)
+        # s1 голосует за вариант s2; пока голосуют не все, фаза не меняется
+        st = store.vote_whoami(code, s1["id"], s1["token"], s2["id"])
+        self.assertEqual(st["phase"], "whoami_vote")
+        self.assertEqual(st["you"]["whoami_vote"], s2["id"])
+        self.assertEqual(st["whoami_voted_ids"], [s1["id"]])
+        self.assertEqual(st["whoami_voted_count"], 1)
+        self.assertEqual(st["whoami_votes"], [])
+        # свой голос можно поменять до конца голосования
+        st = store.vote_whoami(code, s1["id"], s1["token"], s3["id"])
+        self.assertEqual(st["you"]["whoami_vote"], s3["id"])
+        self.assertEqual(st["whoami_voted_ids"], [s1["id"]])
+        self.assertEqual(st["whoami_voted_count"], 1)
+        st = store.vote_whoami(code, s2["id"], s2["token"], s2["id"])
+        self.assertEqual(st["phase"], "whoami_vote")
+        self.assertEqual(st["whoami_voted_count"], 2)
+        # пока голосование идёт, никто не видит, кто за кого голосует
+        for p in players:
+            gst = store.get_state(code, p["id"], p["token"])
+            self.assertEqual(gst["phase"], "whoami_vote")
+            self.assertIsNone(gst["whoami_identity_text"])
+            self.assertEqual(gst["whoami_votes"], [])
+            self.assertEqual(gst["whoami_guessed"], None)
+            self.assertIsNone(gst["whoami_guess"])
+            if p["id"] == guesser["id"]:
+                # отгадывающий не видит даже счётчика проголосовавших
+                self.assertEqual(gst["whoami_voted_ids"], [])
+                self.assertEqual(gst["whoami_voted_count"], 0)
+                self.assertIsNone(gst["you"]["whoami_vote"])
+            else:
+                self.assertEqual(gst["whoami_voted_count"], 2)
+            for cand in gst["whoami_candidates"]:
+                self.assertEqual(set(cand), {"id", "text", "author_name"})
+        # s3 голосует за вариант s2 — у него большинство (2 из 3)
+        st = store.vote_whoami(code, s3["id"], s3["token"], s2["id"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        self.assertEqual(st["whoami_votes"], [])
+        self.assertEqual(st["whoami_voted_ids"], [])
+        # во время отгадывания загаданный вариант видят только остальные
+        for p in others:
+            ost = store.get_state(code, p["id"], p["token"])
+            self.assertEqual(ost["phase"], "whoami_guess")
+            self.assertEqual(ost["whoami_identity_text"], "Лион")
+            self.assertIsNone(ost["whoami_guessed"])
+            self.assertEqual(ost["whoami_votes"], [])
+            for cand in ost["whoami_candidates"]:
+                self.assertEqual(set(cand), {"id", "text", "author_name"})
+        gst = store.get_state(code, guesser["id"], guesser["token"])
+        self.assertEqual(gst["phase"], "whoami_guess")
+        self.assertIsNone(gst["whoami_identity_text"])
+        self.assertIsNone(gst["whoami_guessed"])
+        self.assertIsNone(gst["whoami_guess"])
+        self.assertEqual(gst["whoami_votes"], [])
+        self.assertIsNone(gst["you"]["whoami_vote"])
+        for cand in gst["whoami_candidates"]:
+            self.assertEqual(set(cand), {"id", "text", "author_name"})
+        # отгадывать может только отгадывающий и только из списка вариантов
+        with self.assertRaises(GameError) as ctx:
+            store.guess_whoami(code, s1["id"], s1["token"], s2["id"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        for bad in (None, "", "нет-такого", 5, [s2["id"]]):
+            with self.assertRaises(GameError) as ctx:
+                store.guess_whoami(code, guesser["id"], guesser["token"], bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad)
+        # правильная догадка: +3 отгадывающему
+        st = store.guess_whoami(code, guesser["id"], guesser["token"], s2["id"])
+        self.assertEqual(st["phase"], "result")
+        self.assertTrue(st["whoami_guessed"])
+        self.assertFalse(st["whoami_timed_out"])
+        self.assertEqual(st["whoami_identity_text"], "Лион")
+        self.assertEqual(st["whoami_guess"], "Лион")
+        self.assertEqual(st["whoami_winner_id"], guesser["id"])
+        self.assertEqual(st["winner"], guesser["id"])
+        self.assertEqual(st["result_reason"], "Победил P0: 3 очка за игру!")
+        self.assertEqual(st["round_points"], [{"id": guesser["id"], "points": 3}])
+        self.assertEqual(
+            {p["id"]: p["score"] for p in st["players"]},
+            {guesser["id"]: 3, s1["id"]: 0, s2["id"]: 0, s3["id"]: 0},
+        )
+        # шпионских данных в итогах «Кто я?» нет
+        self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["theme"])
+        self.assertEqual(st["votes"], [])
+        self.assertEqual(st["facts_summary"], [])
+        # голоса раскрываются только в итогах
+        votes = {v["voter_id"]: v for v in st["whoami_votes"]}
+        self.assertEqual(len(st["whoami_votes"]), 3)
+        self.assertEqual(votes[s1["id"]]["voter_name"], "P1")
+        self.assertEqual(votes[s1["id"]]["candidate_id"], s3["id"])
+        self.assertEqual(votes[s1["id"]]["candidate_text"], "Антимаг")
+        self.assertEqual(votes[s2["id"]]["candidate_id"], s2["id"])
+        self.assertEqual(votes[s2["id"]]["candidate_text"], "Лион")
+        self.assertEqual(votes[s3["id"]]["candidate_id"], s2["id"])
+        self.assertEqual(st["whoami_guesser_id"], guesser["id"])
+        self.assertEqual(st["whoami_guesser_name"], "P0")
+        self.assertEqual(st["whoami_candidates"][1]["text"], "Лион")
+        # итог одинаково виден всем, а роль отгадывающего — только ему
+        for p in players:
+            rst = store.get_state(code, p["id"], p["token"])
+            self.assertEqual(rst["phase"], "result")
+            self.assertEqual(rst["winner"], guesser["id"])
+            self.assertEqual(rst["result_reason"], "Победил P0: 3 очка за игру!")
+            self.assertEqual(rst["whoami_identity_text"], "Лион")
+            self.assertEqual(rst["whoami_guess"], "Лион")
+            self.assertTrue(rst["whoami_guessed"])
+            self.assertEqual(rst["you"]["is_whoami_guesser"], p["id"] == guesser["id"])
+            self.assertEqual(rst["whoami_votes"], st["whoami_votes"])
+            self.assertEqual(rst["round_points"], [{"id": guesser["id"], "points": 3}])
+
+    def test_whoami_wrong_guess_gives_each_other_point_and_draw(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(3, guesser_index=0)
+        guesser, (s1, s2) = whoami_players(players, players[0]["id"])
+        submit_candidates(store, code, players, {s1["id"]: "Пудж", s2["id"]: "Лион"})
+        store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+        st = store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        st = store.get_state(code, s1["id"], s1["token"])
+        self.assertEqual(st["whoami_identity_text"], "Пудж")
+        # отгадывающий ошибается
+        st = store.guess_whoami(code, guesser["id"], guesser["token"], s2["id"])
+        self.assertEqual(st["phase"], "result")
+        self.assertFalse(st["whoami_guessed"])
+        self.assertFalse(st["whoami_timed_out"])
+        self.assertEqual(st["whoami_guess"], "Лион")
+        self.assertEqual(st["whoami_identity_text"], "Пудж")
+        # при неверной догадке по очку получает каждый из остальных — ничья
+        self.assertIsNone(st["whoami_winner_id"])
+        self.assertEqual(st["winner"], "draw")
+        self.assertEqual(st["result_reason"], "Ничья: P1, P2 — по 1 очку за игру!")
+        self.assertEqual(
+            {x["id"]: x["points"] for x in st["round_points"]}, {s1["id"]: 1, s2["id"]: 1},
+        )
+        self.assertEqual(
+            {p["id"]: p["score"] for p in st["players"]},
+            {guesser["id"]: 0, s1["id"]: 1, s2["id"]: 1},
+        )
+        # вторая попытка отгадать уже нельзя
+        with self.assertRaises(GameError) as ctx:
+            store.guess_whoami(code, guesser["id"], guesser["token"], s1["id"])
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_whoami_vote_tie_and_empty_votes_are_broken_by_rng(self) -> None:
+        # ничья 1:1:1 — побеждает вариант, выбранный rng (spy_index=1 → второй в списке)
+        store, clock, code, players, rng = self._whoami_room(4, guesser_index=0)
+        guesser, others = whoami_players(players, players[0]["id"])
+        s1, s2, s3 = others
+        submit_candidates(store, code, players, {s1["id"]: "Пудж", s2["id"]: "Лион", s3["id"]: "Антимаг"})
+        rng.spy_index = 1
+        store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+        store.vote_whoami(code, s2["id"], s2["token"], s2["id"])
+        st = store.vote_whoami(code, s3["id"], s3["token"], s3["id"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        st = store.get_state(code, s1["id"], s1["token"])
+        self.assertEqual(st["whoami_identity_text"], "Лион")
+        # если никто не проголосовал до таймаута, вариант тоже выбирается случайно
+        store2, clock2, code2, players2, rng2 = self._whoami_room(3, guesser_index=0)
+        g2, (a1, a2) = whoami_players(players2, players2[0]["id"])
+        submit_candidates(store2, code2, players2, {a1["id"]: "Пудж", a2["id"]: "Лион"})
+        rng2.spy_index = -1  # второй из двух вариантов
+        clock2.advance(WHOAMI_VOTE_SECONDS)
+        st = store2.get_state(code2, a1["id"], a1["token"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        self.assertEqual(st["whoami_identity_text"], "Лион")
+        gst = store2.get_state(code2, g2["id"], g2["token"])
+        self.assertIsNone(gst["whoami_identity_text"])
+        # при равенстве голосов 2:2 победитель тоже выбирается rng
+        store3, clock3, code3, players3, rng3 = self._whoami_room(5, guesser_index=0)
+        g3, rest3 = whoami_players(players3, players3[0]["id"])
+        b1, b2, b3, b4 = rest3
+        submit_candidates(store3, code3, players3, {
+            b1["id"]: "Пудж", b2["id"]: "Лион", b3["id"]: "Антимаг", b4["id"]: "Тётка",
+        })
+        rng3.spy_index = 3  # третий в списке лидеров (b1 и b3) → вариант b3
+        store3.vote_whoami(code3, b1["id"], b1["token"], b1["id"])
+        store3.vote_whoami(code3, b2["id"], b2["token"], b1["id"])
+        store3.vote_whoami(code3, b3["id"], b3["token"], b3["id"])
+        st = store3.vote_whoami(code3, b4["id"], b4["token"], b3["id"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        st = store3.get_state(code3, b1["id"], b1["token"])
+        self.assertEqual(st["whoami_identity_text"], "Антимаг")
+
+    def test_whoami_single_candidate_skips_vote_and_timeouts(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(3, guesser_index=0)
+        guesser, (s1, s2) = whoami_players(players, players[0]["id"])
+        st = store.submit_whoami_candidate(code, s1["id"], s1["token"], "Пудж")
+        self.assertEqual(st["phase"], "whoami_submit")
+        # s2 так и не прислал вариант — по таймауту единственный вариант сразу становится загаданным
+        clock.advance(WHOAMI_SUBMIT_SECONDS)
+        st = store.get_state(code, s1["id"], s1["token"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        self.assertEqual(st["whoami_identity_text"], "Пудж")
+        self.assertEqual(st["whoami_votes"], [])
+        gst = store.get_state(code, guesser["id"], guesser["token"])
+        self.assertIsNone(gst["whoami_identity_text"])
+        self.assertEqual([c["text"] for c in gst["whoami_candidates"]], ["Пудж"])
+        # s2, не успевший предложить вариант, всё равно увидит загаданное
+        ost = store.get_state(code, s2["id"], s2["token"])
+        self.assertEqual(ost["whoami_identity_text"], "Пудж")
+        # отгадывающий не успел — по очку остальным
+        clock.advance(WHOAMI_GUESS_SECONDS)
+        st = store.get_state(code, guesser["id"], guesser["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertFalse(st["whoami_guessed"])
+        self.assertTrue(st["whoami_timed_out"])
+        self.assertIsNone(st["whoami_guess"])
+        self.assertEqual(st["whoami_identity_text"], "Пудж")
+        self.assertEqual(st["winner"], "draw")
+        self.assertEqual(st["result_reason"], "Ничья: P1, P2 — по 1 очку за игру!")
+        self.assertEqual(
+            {p["id"]: p["score"] for p in st["players"]},
+            {guesser["id"]: 0, s1["id"]: 1, s2["id"]: 1},
+        )
+        self.assertEqual(
+            {x["id"]: x["points"] for x in st["round_points"]}, {s1["id"]: 1, s2["id"]: 1},
+        )
+
+    def test_whoami_vote_timeout_picks_leader(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(4, guesser_index=0)
+        guesser, others = whoami_players(players, players[0]["id"])
+        s1, s2, s3 = others
+        submit_candidates(store, code, players, {s1["id"]: "Пудж", s2["id"]: "Лион", s3["id"]: "Антимаг"})
+        store.vote_whoami(code, s1["id"], s1["token"], s2["id"])
+        clock.advance(WHOAMI_VOTE_SECONDS)
+        st = store.get_state(code, s1["id"], s1["token"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        self.assertEqual(st["whoami_identity_text"], "Лион")  # у Лиона 1 голос, у остальных 0
+        gst = store.get_state(code, guesser["id"], guesser["token"])
+        self.assertIsNone(gst["whoami_identity_text"])
+        # не успевшие проголосовать не мешают: отгадывающий угадывает
+        st = store.guess_whoami(code, guesser["id"], guesser["token"], s2["id"])
+        self.assertEqual(st["phase"], "result")
+        self.assertTrue(st["whoami_guessed"])
+        self.assertEqual(st["winner"], guesser["id"])
+        self.assertEqual({v["voter_id"]: v["candidate_id"] for v in st["whoami_votes"]}, {s1["id"]: s2["id"]})
+
+    def test_whoami_no_candidates_draw(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(3, guesser_index=0)
+        clock.advance(WHOAMI_SUBMIT_SECONDS)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertIsNone(st["whoami_guess"])
+        self.assertIsNone(st["whoami_guessed"])
+        self.assertFalse(st["whoami_timed_out"])
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["whoami_winner_id"])
+        self.assertEqual(st["result_reason"], "Никто не предложил варианты — игра без результата.")
+        self.assertEqual(st["round_points"], [])
+        self.assertEqual([p["score"] for p in st["players"]], [0, 0, 0])
+        # в лобби из такого результата вернуться можно
+        st = store.to_lobby(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["notice"], "")
+
+    # ------------------------------------------------------------------ #
+    #  Выход игроков                                                      #
+    # ------------------------------------------------------------------ #
+
+    def test_whoami_leave_guesser_cancels_game(self) -> None:
+        for stage in ("whoami_submit", "whoami_vote", "whoami_guess"):
+            with self.subTest(stage=stage):
+                store, clock, code, players, rng = self._whoami_room(4, guesser_index=0)
+                guesser, others = whoami_players(players, players[0]["id"])
+                s1, s2, s3 = others
+                if stage != "whoami_submit":
+                    submit_candidates(store, code, players, {
+                        s1["id"]: "Пудж", s2["id"]: "Лион", s3["id"]: "Антимаг",
+                    })
+                if stage == "whoami_guess":
+                    store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+                    store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+                    store.vote_whoami(code, s3["id"], s3["token"], s1["id"])
+                self.assertEqual(store._rooms[code].phase, stage)
+                res = store.leave_room(code, guesser["id"], guesser["token"])
+                self.assertFalse(res.get("closed"))
+                room = store._rooms[code]
+                self.assertEqual(room.phase, "lobby")
+                self.assertEqual(room.notice, "Игра отменена: отгадывающий вышел из комнаты.")
+                self.assertEqual(room.mode, "whoami")
+                st = store.get_state(code, s1["id"], s1["token"])
+                self.assertEqual(st["phase"], "lobby")
+                self.assertEqual(st["whoami_candidates"], [])
+                self.assertIsNone(st["whoami_guesser_id"])
+                self.assertIsNone(st["whoami_identity_text"])
+                self.assertEqual(st["round_number"], 1)
+                self.assertEqual([p["score"] for p in st["players"]], [0, 0, 0])
+                # хост перешёл к s1, новый раунд запускается без проблем
+                self.assertEqual(st["host_id"], s1["id"])
+                st2 = store.start_round(code, s1["id"], s1["token"])
+                self.assertEqual(st2["phase"], "whoami_submit")
+                self.assertEqual(st2["round_number"], 2)
+                self.assertEqual(st2["notice"], "")
+
+    def test_whoami_leave_suggester_drops_candidate_and_vote(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(5, guesser_index=0)
+        guesser, others = whoami_players(players, players[0]["id"])
+        s1, s2, s3, s4 = others
+        submit_candidates(store, code, players, {
+            s1["id"]: "Пудж", s2["id"]: "Лион", s3["id"]: "Антимаг", s4["id"]: "Тётка",
+        })
+        self.assertEqual(store._rooms[code].phase, "whoami_vote")
+        store.vote_whoami(code, s1["id"], s1["token"], s3["id"])
+        store.vote_whoami(code, s2["id"], s2["token"], s3["id"])
+        # s3 выходит: его вариант исчезает, голоса за него сгорают, фаза остаётся голосованием
+        store.leave_room(code, s3["id"], s3["token"])
+        room = store._rooms[code]
+        self.assertEqual(room.phase, "whoami_vote")
+        self.assertEqual([c["text"] for c in room.whoami_candidates], ["Пудж", "Лион", "Тётка"])
+        self.assertEqual(room.whoami_votes, {})
+        st = store.get_state(code, s1["id"], s1["token"])
+        self.assertEqual(st["whoami_candidates"], [
+            {"id": s1["id"], "text": "Пудж", "author_name": "P1"},
+            {"id": s2["id"], "text": "Лион", "author_name": "P2"},
+            {"id": s4["id"], "text": "Тётка", "author_name": "P4"},
+        ])
+        self.assertIsNone(st["you"]["whoami_vote"])
+        self.assertEqual(st["whoami_voted_count"], 0)
+        self.assertEqual(st["whoami_suggesters_total"], 3)
+        # голос за исчезнувший вариант не принимается
+        with self.assertRaises(GameError) as ctx:
+            store.vote_whoami(code, s1["id"], s1["token"], s3["id"])
+        self.assertEqual(ctx.exception.code, "bad_request")
+        # голоса за оставшиеся варианты снова работают, и после всех голосов выбирается «Пудж»
+        store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+        store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+        st = store.vote_whoami(code, s4["id"], s4["token"], s1["id"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        st = store.get_state(code, s2["id"], s2["token"])
+        self.assertEqual(st["whoami_identity_text"], "Пудж")
+        # уход ещё одного участника в фазе отгадывания не ломает игру (осталось 3)
+        store.leave_room(code, s4["id"], s4["token"])
+        self.assertEqual(store._rooms[code].phase, "whoami_guess")
+        st = store.get_state(code, s1["id"], s1["token"])
+        self.assertEqual(st["whoami_identity_text"], "Пудж")
+        gst = store.get_state(code, guesser["id"], guesser["token"])
+        self.assertIsNone(gst["whoami_identity_text"])
+        # отгадывающий угадывает «Пудж» — очко только ему
+        st = store.guess_whoami(code, guesser["id"], guesser["token"], s1["id"])
+        self.assertEqual(st["phase"], "result")
+        self.assertTrue(st["whoami_guessed"])
+        self.assertEqual(st["round_points"], [{"id": guesser["id"], "points": 3}])
+        # s4 вышел до итогов, поэтому в раскрытых голосах остались только оставшиеся
+        self.assertEqual([v["voter_id"] for v in st["whoami_votes"]], [s1["id"], s2["id"]])
+        # новый раунд: если во время отгадывания уходит не-отгадывающий и игроков становится < 3 — отмена
+        st = store.start_round(code, guesser["id"], guesser["token"])
+        self.assertEqual(st["phase"], "whoami_submit")
+        self.assertEqual(st["whoami_guesser_id"], guesser["id"])  # rng снова выбирает P0
+        submit_candidates(store, code, players, {s1["id"]: "Пудж", s2["id"]: "Лион"})
+        store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+        st = store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        res = store.leave_room(code, s2["id"], s2["token"])
+        self.assertFalse(res.get("closed"))
+        room = store._rooms[code]
+        self.assertEqual(room.phase, "lobby")
+        self.assertEqual(room.notice, f"Игра отменена: игроков осталось меньше {MIN_PLAYERS}.")
+        self.assertEqual(room.mode, "whoami")
+        self.assertEqual(len(room.players), 2)
+        # очки, набранные в прошлом раунде, сохранились
+        self.assertEqual({p.name: p.score for p in room.players}, {"P0": 3, "P1": 0})
+
+    # ------------------------------------------------------------------ #
+    #  Итоги, лобби и изоляция режимов                                    #
+    # ------------------------------------------------------------------ #
+
+    def test_whoami_to_lobby_second_round_and_cumulative_scoring(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(3, guesser_index=0)
+        guesser, (s1, s2) = whoami_players(players, players[0]["id"])
+        submit_candidates(store, code, players, {s1["id"]: "Пудж", s2["id"]: "Лион"})
+        store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+        store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+        st = store.guess_whoami(code, guesser["id"], guesser["token"], s1["id"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], guesser["id"])
+        # в лобби может вернуть только хост
+        with self.assertRaises(GameError) as ctx:
+            store.to_lobby(code, s1["id"], s1["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        # второй раунд подряд (без лобби): отгадывающий — P1, очки копятся
+        rng.spy_index = 1
+        st = store.start_round(code, guesser["id"], guesser["token"])
+        self.assertEqual(st["round_number"], 2)
+        self.assertEqual(st["phase"], "whoami_submit")
+        self.assertEqual(st["whoami_guesser_id"], s1["id"])
+        self.assertEqual(st["whoami_candidates"], [])
+        self.assertEqual(st["whoami_votes"], [])
+        self.assertEqual(st["whoami_submitted_count"], 0)
+        self.assertEqual(st["whoami_submitted_ids"], [])
+        self.assertIsNone(st["whoami_identity_text"])
+        self.assertIsNone(st["whoami_guess"])
+        self.assertIsNone(st["whoami_guessed"])
+        self.assertIsNone(st["whoami_winner_id"])
+        self.assertEqual(st["round_points"], [])
+        self.assertEqual(st["winner"], None)
+        self.assertEqual(st["result_reason"], "")
+        self.assertEqual([p["score"] for p in st["players"]], [3, 0, 0])
+        # P1 отгадывает, варианты дают P0 и P2; побеждает вариант «Лион» (2 голоса)
+        submit_candidates(store, code, [guesser, s2], {guesser["id"]: "Пудж", s2["id"]: "Лион"})
+        store.vote_whoami(code, guesser["id"], guesser["token"], s2["id"])
+        st = store.vote_whoami(code, s2["id"], s2["token"], s2["id"])
+        self.assertEqual(st["phase"], "whoami_guess")
+        # P1 ошибается: по очку P0 и P2; в этой игре ничья, но по сумме очков впереди P0 (4)
+        st = store.guess_whoami(code, s1["id"], s1["token"], guesser["id"])
+        self.assertEqual(st["phase"], "result")
+        self.assertFalse(st["whoami_guessed"])
+        self.assertEqual(st["whoami_guess"], "Пудж")
+        self.assertEqual(st["whoami_identity_text"], "Лион")
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["whoami_winner_id"])
+        self.assertEqual(st["result_reason"], "Ничья: P0, P2 — по 1 очку за игру!")
+        self.assertEqual(
+            {x["id"]: x["points"] for x in st["round_points"]}, {guesser["id"]: 1, s2["id"]: 1},
+        )
+        self.assertEqual([p["score"] for p in st["players"]], [4, 0, 1])
+        # возврат в лобби сохраняет очки и игру, но чистит поля раунда
+        st = store.to_lobby(code, guesser["id"], guesser["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["mode"], "whoami")
+        self.assertEqual(st["round_number"], 2)
+        self.assertEqual([p["score"] for p in st["players"]], [4, 0, 1])
+        self.assertEqual(st["whoami_candidates"], [])
+        self.assertIsNone(st["whoami_guesser_id"])
+        self.assertIsNone(st["whoami_guesser_name"])
+        self.assertIsNone(st["whoami_identity_text"])
+        self.assertIsNone(st["whoami_guess"])
+        self.assertIsNone(st["whoami_guessed"])
+        self.assertIsNone(st["whoami_winner_id"])
+        self.assertEqual(st["whoami_votes"], [])
+        self.assertEqual(st["round_points"], [])
+        self.assertEqual(st["result_reason"], "")
+
+    def test_whoami_other_modes_isolated_and_themes_untouched(self) -> None:
+        store, clock, code, players, rng = self._whoami_room(3, guesser_index=0)
+        guesser, (s1, s2) = whoami_players(players, players[0]["id"])
+        # шпионские и фактовые действия недоступны в «Кто я?»
+        for call in (
+            lambda: store.begin_voting(code, guesser["id"], guesser["token"]),
+            lambda: store.advance_turn(code, guesser["id"], guesser["token"]),
+            lambda: store.guess_theme(code, guesser["id"], guesser["token"], "Пудж"),
+            lambda: store.judge_guess(code, guesser["id"], guesser["token"], True),
+            lambda: store.cast_vote(code, s1["id"], s1["token"], s2["id"]),
+            lambda: store.submit_facts(code, s1["id"], s1["token"], claims_for("P1"), 0),
+            lambda: store.guess_lie(code, s1["id"], s1["token"], 0),
+            lambda: store.next_fact(code, guesser["id"], guesser["token"]),
+        ):
+            with self.assertRaises(GameError) as ctx:
+                call()
+            self.assertEqual(ctx.exception.code, "conflict")
+        # в whoami нет шпионских и фактовых полей
+        st = store.get_state(code, s1["id"], s1["token"])
+        self.assertIsNone(st["spy_id"])
+        self.assertIsNone(st["theme"])
+        self.assertIsNone(st["you"]["role"])
+        self.assertEqual(st["votes"], [])
+        self.assertEqual(st["fact_claims"], [])
+        self.assertEqual(st["facts_summary"], [])
+        # проводим раунд «Кто я?» до конца — темы не расходуются
+        submit_candidates(store, code, players, {s1["id"]: "Пудж", s2["id"]: "Лион"})
+        store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+        store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+        st = store.guess_whoami(code, guesser["id"], guesser["token"], s1["id"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))
+        self.assertEqual(st["themes_total"], len(TEST_THEMES))
+        self.assertEqual(store.used_theme_ids(), [])
+        # возвращаемся в лобби, переключаемся на шпиона — очки сброшены, whoami-поля пусты
+        store.to_lobby(code, guesser["id"], guesser["token"])
+        st = store.set_mode(code, guesser["id"], guesser["token"], "spy")
+        self.assertEqual(st["mode"], "spy")
+        self.assertEqual([x["score"] for x in st["players"]], [0, 0, 0])
+        st = store.start_round(code, guesser["id"], guesser["token"])
+        self.assertEqual(st["phase"], "playing")
+        self.assertEqual(st["themes_left"], len(TEST_THEMES) - 1)
+        self.assertEqual(store.used_theme_ids(), [TEST_THEMES[0]["id"]])
+        self.assertEqual(st["whoami_candidates"], [])
+        self.assertIsNone(st["whoami_guesser_id"])
+        self.assertIsNone(st["whoami_identity_text"])
+        self.assertIsNone(st["whoami_guess"])
+        self.assertIsNone(st["whoami_guessed"])
+        self.assertEqual(st["whoami_votes"], [])
+        self.assertIsNone(st["you"]["is_whoami_guesser"])
+        self.assertIsNone(st["you"]["whoami_candidate"])
+        self.assertIsNone(st["you"]["whoami_vote"])
+        # в шпионе и фактах whoami-действия недоступны
+        with self.assertRaises(GameError) as ctx:
+            store.submit_whoami_candidate(code, s1["id"], s1["token"], "Пудж")
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.guess_whoami(code, s1["id"], s1["token"], s1["id"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        code_f, players_f = make_room(store, 3, prefix="F")
+        start_facts(store, code_f, players_f)
+        st = store.get_state(code_f, players_f[0]["id"], players_f[0]["token"])
+        self.assertEqual(st["whoami_candidates"], [])
+        self.assertIsNone(st["whoami_guesser_id"])
+        self.assertIsNone(st["whoami_identity_text"])
+        self.assertEqual(st["whoami_votes"], [])
+        self.assertIsNone(st["you"]["is_whoami_guesser"])
+        with self.assertRaises(GameError) as ctx:
+            store.submit_whoami_candidate(code_f, players_f[0]["id"], players_f[0]["token"], "Пудж")
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.guess_whoami(code_f, players_f[0]["id"], players_f[0]["token"], players_f[0]["id"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        # и обратно: из фактов в whoami (через новую комнату — в активной игре режим не сменить)
+        code_w, players_w = make_room(store, 3, prefix="W")
+        store.set_mode(code_w, players_w[0]["id"], players_w[0]["token"], "facts")
+        store.set_mode(code_w, players_w[0]["id"], players_w[0]["token"], "whoami")
+        st = store.start_round(code_w, players_w[0]["id"], players_w[0]["token"])
+        self.assertEqual(st["phase"], "whoami_submit")
+        self.assertIsNone(st["you"]["facts"])
+        self.assertEqual(st["fact_claims"], [])
+        self.assertEqual(st["facts_summary"], [])
+        # в активной фактовой игре режим не сменить
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code_f, players_f[0]["id"], players_f[0]["token"], "whoami")
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_new_player_cannot_join_mid_whoami_game(self) -> None:
+        for stage in ("whoami_submit", "whoami_vote", "whoami_guess"):
+            with self.subTest(stage=stage):
+                store, clock, code, players, rng = self._whoami_room(3, guesser_index=0)
+                guesser, (s1, s2) = whoami_players(players, players[0]["id"])
+                if stage != "whoami_submit":
+                    submit_candidates(store, code, players, {s1["id"]: "Пудж", s2["id"]: "Лион"})
+                if stage == "whoami_guess":
+                    store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
+                    store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+                self.assertEqual(store._rooms[code].phase, stage)
+                with self.assertRaises(GameError) as ctx:
+                    store.join_room(code, "Late")
+                self.assertEqual(ctx.exception.code, "conflict")
+                self.assertEqual(len(store._rooms[code].players), 3)
 
 
 if __name__ == "__main__":

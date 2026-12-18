@@ -702,6 +702,49 @@ body {
 .claim-picks-inline { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.35; overflow-wrap: anywhere; }
 
 /* ------------------------------------------------------------------ */
+/*  «Кто я?»                                                           */
+/* ------------------------------------------------------------------ */
+.phase-pill.whoami { background: rgba(167, 139, 250, .16); border-color: rgba(167, 139, 250, .45); color: #cdbcff; }
+.whoami-card { padding: 22px; }
+.whoami-card .vote-head h2 { font-size: clamp(21px, 4.2vw, 28px); line-height: 1.15; }
+.whoami-card .vote-progress { margin: 14px 0; }
+.whoami-cands { margin-top: 14px; }
+.whoami-cand-author { display: block; font-size: 11.5px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+.whoami-form-card .whoami-input { height: 48px; font-weight: 600; margin-bottom: 4px; }
+.whoami-form-card .btn.primary { margin-top: 6px; }
+.whoami-submitted { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.whoami-submitted .votes-wrap { margin-top: 8px; }
+.whoami-chip { white-space: normal; text-align: left; line-height: 1.4; }
+.whoami-chip.own { border-color: rgba(232, 182, 90, .45); background: rgba(232, 182, 90, .08); }
+.whoami-chip .chip-author { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.whoami-chip.own .chip-author { color: #e9cf98; }
+.whoami-confirm { margin-top: 14px; }
+.whoami-reveal-card { border-color: rgba(167, 139, 250, .32); }
+.whoami-identity {
+  display: inline-block; color: #d3c4ff; font-size: clamp(28px, 5.6vw, 42px); line-height: 1.08;
+  letter-spacing: -.01em; overflow-wrap: anywhere; text-shadow: 0 0 34px rgba(167, 139, 250, .28);
+}
+.whoami-reveal-card .vote-head h2 { margin: 6px 0 8px; }
+.whoami-voters { margin-top: 8px; }
+.claim-item.is-chosen { border-color: rgba(232, 182, 90, .6); background: rgba(232, 182, 90, .08); }
+.claim-tag.chosen { background: rgba(232, 182, 90, .16); color: #f3d79c; border-color: rgba(232, 182, 90, .42); }
+.whoami-summary-card { display: flex; flex-direction: column; gap: 4px; }
+.whoami-answer-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin: 12px 0 10px; }
+.whoami-answer {
+  padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, .025); min-width: 0;
+}
+.whoami-answer-text { font-size: clamp(19px, 3.6vw, 24px); font-weight: 800; color: #f3d79c; overflow-wrap: anywhere; margin-top: 2px; line-height: 1.2; }
+.whoami-answer-text.small { font-size: 16px; color: var(--text); font-weight: 700; }
+.whoami-verdict-line { margin: 4px 0 2px; }
+.whoami-verdict {
+  display: inline-block; padding: 5px 10px; border-radius: 8px; font-weight: 800; font-size: 12.5px;
+  border: 1px solid transparent;
+}
+.whoami-verdict.ok { background: rgba(126, 217, 87, .12); color: #a8ea8c; border-color: rgba(126, 217, 87, .32); }
+.whoami-verdict.fail { background: rgba(255, 107, 94, .12); color: #ffb0a8; border-color: rgba(255, 107, 94, .38); }
+
+/* ------------------------------------------------------------------ */
 /*  Модальные окна, тост, офлайн-плашка                                */
 /* ------------------------------------------------------------------ */
 .modal { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; }
@@ -786,6 +829,8 @@ body {
   .claim-item.compact { flex-wrap: nowrap; }
   .claim-item.compact .claim-tag { align-self: center; }
   .facts-author-line { gap: 10px; }
+  .whoami-answer-row { grid-template-columns: 1fr; }
+  .whoami-card { padding: 16px; }
 }
 @media (max-width: 420px) {
   .game-head-right { margin-left: 0; width: 100%; }

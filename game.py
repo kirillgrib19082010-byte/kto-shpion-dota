@@ -47,7 +47,7 @@ from typing import Any, Callable
 from themes import THEMES
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -59,17 +59,26 @@ JUDGE_SECONDS = 60
 GUESS_MAX_LEN = 60
 SPY_FIRST_SPEAKER_WEIGHT = 0.75  # шпион может говорить первым, но чуть реже мирного
 
-# «Два факта и ложь»
-MODES = ("spy", "facts")
-MODE_LABELS = {"spy": "Кто шпион?", "facts": "Два факта и ложь"}
+# Игры: «Кто шпион?», «Два факта и ложь», «Кто я?»
+MODES = ("spy", "facts", "whoami")
+MODE_LABELS = {"spy": "Кто шпион?", "facts": "Два факта и ложь", "whoami": "Кто я?"}
 FACT_WRITE_SECONDS = 180
 FACT_GUESS_SECONDS = 45
 FACT_REVEAL_SECONDS = 45
 FACT_MAX_LEN = 120
 FACT_COUNT = 3
 
+# «Кто я?»: остальные предлагают варианты, голосуют, отгадывающий спрашивает «да/нет»
+WHOAMI_SUBMIT_SECONDS = 90
+WHOAMI_VOTE_SECONDS = 45
+WHOAMI_GUESS_SECONDS = 180
+WHOAMI_MAX_LEN = 40
+WHOAMI_POINTS_GUESSER = 3
+WHOAMI_POINTS_OTHERS = 1
+
 FACT_PHASES = ("facts_writing", "facts_guessing", "facts_reveal")
-ACTIVE_PHASES = ("playing", "voting", "spy_guess", "judging") + FACT_PHASES
+WHOAMI_PHASES = ("whoami_submit", "whoami_vote", "whoami_guess")
+ACTIVE_PHASES = ("playing", "voting", "spy_guess", "judging") + FACT_PHASES + WHOAMI_PHASES
 NAME_MAX = 18
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 CODE_LEN = 4
@@ -109,9 +118,10 @@ class Room:
     code: str
     players: list[Player] = field(default_factory=list)
     host_id: str | None = None
-    mode: str = "spy"  # spy | facts
+    mode: str = "spy"  # spy | facts | whoami
     # lobby | playing | voting | spy_guess | judging | result
     #       | facts_writing | facts_guessing | facts_reveal | result
+    #       | whoami_submit | whoami_vote | whoami_guess | result
     phase: str = "lobby"
     round_number: int = 0
     settings: dict[str, int] = field(default_factory=lambda: {"round_seconds": DEFAULT_ROUND_SECONDS})
@@ -138,6 +148,16 @@ class Room:
     # автор -> {кто угадывал: индекс выбранного утверждения}
     fact_guesses: dict[str, dict[str, int]] = field(default_factory=dict)
     facts_winner_id: str | None = None
+    # «Кто я?»: отгадывающий, варианты (id = автор варианта), голоса, выбранный вариант, ответ
+    whoami_guesser_id: str | None = None
+    whoami_candidates: list[dict[str, str]] = field(default_factory=list)
+    whoami_votes: dict[str, str] = field(default_factory=dict)
+    whoami_identity_id: str | None = None
+    whoami_identity_text: str | None = None
+    whoami_guess: str | None = None
+    whoami_guessed: bool | None = None
+    whoami_timed_out: bool = False
+    whoami_winner_id: str | None = None
     notice: str = ""
     updated_at: float = 0.0
 
@@ -339,7 +359,7 @@ class GameStore:
             return self._serialize_locked(room, player.id, now)
 
     def set_mode(self, code: Any, player_id: Any, token: Any, mode: Any) -> dict[str, Any]:
-        """Хост выбирает игру в лобби: «Кто шпион?» или «Два факта и ложь»."""
+        """Хост выбирает игру в лобби: «Кто шпион?», «Два факта и ложь» или «Кто я?»."""
         with self._lock:
             now = self._now()
             room = self._get_room_locked(code)
@@ -375,6 +395,9 @@ class GameStore:
                 )
             if room.mode == "facts":
                 self._start_facts_locked(room, now)
+                return self._serialize_locked(room, player.id, now)
+            if room.mode == "whoami":
+                self._start_whoami_locked(room, now)
                 return self._serialize_locked(room, player.id, now)
             available = self._available_themes_locked()
             if not available:
@@ -569,6 +592,84 @@ class GameStore:
             self._advance_fact_locked(room, now)
             return self._serialize_locked(room, player.id, now)
 
+    # ------------------------------------------------------------------ #
+    #  «Кто я?»                                                           #
+    # ------------------------------------------------------------------ #
+
+    def submit_whoami_candidate(self, code: Any, player_id: Any, token: Any, text: Any) -> dict[str, Any]:
+        """Участник (не отгадывающий) предлагает, кем может быть отгадывающий."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "whoami_submit":
+                raise GameError("Сейчас не время предлагать варианты.", 409, "conflict")
+            if player.id == room.whoami_guesser_id:
+                raise GameError("Ты отгадываешь — варианты предлагают остальные.", 403, "forbidden")
+            if player.id not in room.participants:
+                raise GameError("Ты не участвуешь в этой игре.", 403, "forbidden")
+            clean = self._norm_whoami_candidate(text)
+            key = self._whoami_key(clean)
+            for cand in room.whoami_candidates:
+                if cand["id"] != player.id and self._whoami_key(cand["text"]) == key:
+                    raise GameError("Такой вариант уже предложили — придумай другой.", 400, "bad_request")
+            for cand in room.whoami_candidates:
+                if cand["id"] == player.id:
+                    cand["text"] = clean
+                    break
+            else:
+                room.whoami_candidates.append({"id": player.id, "text": clean})
+            room.updated_at = now
+            self._maybe_begin_whoami_vote_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
+    def vote_whoami(self, code: Any, player_id: Any, token: Any, candidate_id: Any) -> dict[str, Any]:
+        """Участник (не отгадывающий) голосует, какой вариант станет загаданным."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "whoami_vote":
+                raise GameError("Сейчас не время голосовать за вариант.", 409, "conflict")
+            if player.id == room.whoami_guesser_id:
+                raise GameError("Ты отгадываешь — вариант выбирают остальные.", 403, "forbidden")
+            if player.id not in room.participants:
+                raise GameError("Ты не участвуешь в этой игре.", 403, "forbidden")
+            if not isinstance(candidate_id, str) or not any(
+                c["id"] == candidate_id for c in room.whoami_candidates
+            ):
+                raise GameError("Такого варианта нет — выбери из списка.", 400, "bad_request")
+            room.whoami_votes[player.id] = candidate_id
+            room.updated_at = now
+            self._maybe_resolve_whoami_vote_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
+    def guess_whoami(self, code: Any, player_id: Any, token: Any, candidate_id: Any) -> dict[str, Any]:
+        """Отгадывающий делает единственную попытку: выбирает, кем он является."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "whoami_guess":
+                raise GameError("Сейчас не время отгадывать.", 409, "conflict")
+            if player.id != room.whoami_guesser_id:
+                raise GameError("Отвечает только отгадывающий.", 403, "forbidden")
+            if room.whoami_identity_text is None:
+                raise GameError("Загаданный вариант ещё не выбран.", 409, "conflict")
+            chosen = None
+            if isinstance(candidate_id, str):
+                chosen = next((c for c in room.whoami_candidates if c["id"] == candidate_id), None)
+            if chosen is None:
+                raise GameError("Выбери вариант из списка.", 400, "bad_request")
+            room.whoami_guess = chosen["text"]
+            self._finish_whoami_locked(
+                room, now, guessed=chosen["id"] == room.whoami_identity_id, timed_out=False,
+            )
+            return self._serialize_locked(room, player.id, now)
+
     def to_lobby(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
@@ -594,7 +695,8 @@ class GameStore:
             leaver_name = player.name
             active = room.phase in ACTIVE_PHASES
             was_facts = room.phase in FACT_PHASES
-            was_spy = pid == room.spy_id if active and not was_facts else False
+            was_whoami = room.phase in WHOAMI_PHASES
+            was_spy = pid == room.spy_id if active and not was_facts and not was_whoami else False
             was_participant = pid in room.participants
             was_current_fact_author = was_facts and self._fact_author_id_locked(room) == pid
 
@@ -602,6 +704,10 @@ class GameStore:
             room.players = [p for p in room.players if p.id != pid]
             room.votes = {v: t for v, t in room.votes.items() if v != pid and t != pid}
             room.judge_votes = {v: c for v, c in room.judge_votes.items() if v != pid}
+            room.whoami_votes = {
+                v: t for v, t in room.whoami_votes.items() if v != pid and t != pid
+            }
+            room.whoami_candidates = [c for c in room.whoami_candidates if c["id"] != pid]
             if pid in room.order:
                 idx = room.order.index(pid)
                 room.order.remove(pid)
@@ -626,7 +732,9 @@ class GameStore:
             if room.host_id == pid:
                 room.host_id = room.players[0].id
 
-            if active and was_facts:
+            if active and was_whoami:
+                self._whoami_leave_locked(room, pid, now)
+            elif active and was_facts:
                 if len(room.players) < MIN_PLAYERS:
                     self._clear_round_locked(room)
                     room.phase = "lobby"
@@ -794,6 +902,15 @@ class GameStore:
         room.facts_index = 0
         room.fact_guesses = {}
         room.facts_winner_id = None
+        room.whoami_guesser_id = None
+        room.whoami_candidates = []
+        room.whoami_votes = {}
+        room.whoami_identity_id = None
+        room.whoami_identity_text = None
+        room.whoami_guess = None
+        room.whoami_guessed = None
+        room.whoami_timed_out = False
+        room.whoami_winner_id = None
 
     # ------------------------------------------------------------------ #
     #  «Два факта и ложь»: внутренние помощники                           #
@@ -808,6 +925,19 @@ class GameStore:
         if n == 1:
             return "очко"
         if 2 <= n <= 4:
+            return "очка"
+        return "очков"
+
+    @staticmethod
+    def _plural_points_dative(n: int) -> str:
+        """Форма слова «очко» после «по»: по 1 очку, по 2 очка, по 5 очков."""
+        m = abs(n) % 100
+        if 11 <= m <= 14:
+            return "очков"
+        m %= 10
+        if m == 1:
+            return "очку"
+        if 2 <= m <= 4:
             return "очка"
         return "очков"
 
@@ -973,6 +1103,193 @@ class GameStore:
         room.updated_at = now
 
     # ------------------------------------------------------------------ #
+    #  «Кто я?»: внутренние помощники                                     #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _whoami_key(text: str) -> str:
+        """Ключ сравнения вариантов: без регистра, лишних пробелов и разницы ё/е."""
+        return " ".join(text.casefold().replace("ё", "е").split())
+
+    @staticmethod
+    def _norm_whoami_candidate(raw: Any) -> str:
+        if not isinstance(raw, str):
+            raise GameError("Напиши вариант, кем может быть отгадывающий.", 400, "bad_request")
+        clean = "".join(ch for ch in raw if ch.isprintable())
+        text = " ".join(clean.split())
+        if not text:
+            raise GameError("Напиши вариант, кем может быть отгадывающий.", 400, "bad_request")
+        if len(text) > WHOAMI_MAX_LEN:
+            raise GameError(
+                f"Слишком длинный вариант — максимум {WHOAMI_MAX_LEN} символов.", 400, "bad_request",
+            )
+        return text
+
+    @staticmethod
+    def _whoami_suggesters_locked(room: Room) -> list[str]:
+        """Участники, кроме отгадывающего: они предлагают варианты и голосуют."""
+        return [
+            pid for pid in room.participants
+            if pid != room.whoami_guesser_id and room.player(pid) is not None
+        ]
+
+    def _whoami_votes_pub_locked(self, room: Room) -> list[dict[str, str]]:
+        names = {p.id: p.name for p in room.players}
+        by_id = {c["id"]: c["text"] for c in room.whoami_candidates}
+        out: list[dict[str, str]] = []
+        for vid, cid in room.whoami_votes.items():
+            if vid in names and cid in by_id:
+                out.append({
+                    "voter_id": vid, "voter_name": names[vid],
+                    "candidate_id": cid, "candidate_text": by_id[cid],
+                })
+        return out
+
+    def _start_whoami_locked(self, room: Room, now: float) -> None:
+        self._clear_round_locked(room)
+        room.round_number += 1
+        room.notice = ""
+        room.participants = [p.id for p in room.players]
+        guesser = self._rng.choice(room.players)
+        room.whoami_guesser_id = guesser.id
+        room.phase = "whoami_submit"
+        room.started_at = now
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _maybe_begin_whoami_vote_locked(self, room: Room, now: float) -> None:
+        if room.phase != "whoami_submit":
+            return
+        ids = {c["id"] for c in room.whoami_candidates}
+        suggesters = self._whoami_suggesters_locked(room)
+        if suggesters and all(pid in ids for pid in suggesters):
+            self._begin_whoami_vote_locked(room, now)
+
+    def _begin_whoami_vote_locked(self, room: Room, now: float) -> None:
+        cands = room.whoami_candidates
+        if not cands:
+            self._finish_whoami_locked(
+                room, now, guessed=None, timed_out=False,
+                draw_reason="Никто не предложил варианты — игра без результата.",
+            )
+            return
+        if len(cands) == 1:
+            # выбирать не из чего — единственный вариант сразу становится загаданным
+            self._choose_whoami_identity_locked(room, cands[0], now)
+            return
+        room.phase = "whoami_vote"
+        room.phase_started_at = now
+        room.whoami_votes = {}
+        room.updated_at = now
+
+    def _choose_whoami_identity_locked(self, room: Room, candidate: dict[str, str], now: float) -> None:
+        room.whoami_identity_id = candidate["id"]
+        room.whoami_identity_text = candidate["text"]
+        room.phase = "whoami_guess"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _maybe_resolve_whoami_vote_locked(self, room: Room, now: float) -> None:
+        if room.phase != "whoami_vote":
+            return
+        suggesters = self._whoami_suggesters_locked(room)
+        cand_ids = {c["id"] for c in room.whoami_candidates}
+        if not suggesters or all(room.whoami_votes.get(pid) in cand_ids for pid in suggesters):
+            self._resolve_whoami_vote_locked(room, now)
+
+    def _resolve_whoami_vote_locked(self, room: Room, now: float) -> None:
+        if room.phase != "whoami_vote":
+            return
+        cands = room.whoami_candidates
+        if not cands:
+            self._finish_whoami_locked(
+                room, now, guessed=None, timed_out=False,
+                draw_reason="Никто не предложил варианты — игра без результата.",
+            )
+            return
+        voters = set(self._whoami_suggesters_locked(room))
+        counts = {c["id"]: 0 for c in cands}
+        for vid, cid in room.whoami_votes.items():
+            if vid in voters and cid in counts:
+                counts[cid] += 1
+        best = max(counts.values())
+        leaders = [c for c in cands if counts[c["id"]] == best]
+        # при равенстве голосов (или если никто не голосовал) вариант выбирается случайно
+        winner = leaders[0] if len(leaders) == 1 else self._rng.choice(leaders)
+        self._choose_whoami_identity_locked(room, winner, now)
+
+    def _whoami_submit_timeout_locked(self, room: Room, now: float) -> None:
+        self._begin_whoami_vote_locked(room, now)
+
+    def _finish_whoami_locked(
+        self, room: Room, now: float, *, guessed: bool | None,
+        timed_out: bool = False, draw_reason: str | None = None,
+    ) -> None:
+        room.phase = "result"
+        room.phase_started_at = 0.0
+        room.whoami_guessed = guessed
+        room.whoami_timed_out = bool(timed_out)
+        if draw_reason is not None:
+            room.winner = "draw"
+            room.whoami_winner_id = None
+            room.result_reason = draw_reason
+            room.updated_at = now
+            return
+        parts = [pid for pid in room.participants if room.player(pid) is not None]
+        points: dict[str, int] = {}
+        if guessed:
+            if room.whoami_guesser_id in parts:
+                points[room.whoami_guesser_id] = WHOAMI_POINTS_GUESSER
+        else:
+            for pid in parts:
+                if pid != room.whoami_guesser_id:
+                    points[pid] = WHOAMI_POINTS_OTHERS
+        for pid, pts in points.items():
+            p = room.player(pid)
+            if p is not None and pts:
+                p.score += pts
+                room.round_points[pid] = room.round_points.get(pid, 0) + pts
+        game_points = {pid: room.round_points.get(pid, 0) for pid in parts}
+        best = max(game_points.values()) if game_points else 0
+        leaders = [pid for pid in parts if game_points.get(pid, 0) == best and best > 0]
+        if not leaders:
+            room.whoami_winner_id = None
+            room.winner = "draw"
+            room.result_reason = "Никто не набрал очков — ничья!"
+        elif len(leaders) == 1:
+            room.whoami_winner_id = leaders[0]
+            room.winner = leaders[0]
+            name = self._player_name(room, leaders[0])
+            room.result_reason = f"Победил {name}: {best} {self._plural_points(best)} за игру!"
+        else:
+            room.whoami_winner_id = None
+            room.winner = "draw"
+            names = ", ".join(self._player_name(room, pid) for pid in leaders)
+            room.result_reason = f"Ничья: {names} — по {best} {self._plural_points_dative(best)} за игру!"
+        room.updated_at = now
+
+    def _whoami_leave_locked(self, room: Room, leaver_id: str, now: float) -> None:
+        """Выход игрока во время игры «Кто я?» (игрок уже удалён из комнаты)."""
+        if leaver_id == room.whoami_guesser_id:
+            # без отгадывающего игра теряет смысл — возвращаемся в лобби без очков
+            self._clear_round_locked(room)
+            room.phase = "lobby"
+            room.notice = "Игра отменена: отгадывающий вышел из комнаты."
+            room.updated_at = now
+            return
+        if len(room.players) < MIN_PLAYERS:
+            self._clear_round_locked(room)
+            room.phase = "lobby"
+            room.notice = f"Игра отменена: игроков осталось меньше {MIN_PLAYERS}."
+            room.updated_at = now
+            return
+        if room.phase == "whoami_submit":
+            self._maybe_begin_whoami_vote_locked(room, now)
+        elif room.phase == "whoami_vote":
+            self._maybe_resolve_whoami_vote_locked(room, now)
+        room.updated_at = now
+
+    # ------------------------------------------------------------------ #
     #  Таймеры и переходы фаз                                             #
     # ------------------------------------------------------------------ #
 
@@ -998,6 +1315,15 @@ class GameStore:
         elif room.phase == "facts_reveal":
             if now - room.phase_started_at >= FACT_REVEAL_SECONDS:
                 self._advance_fact_locked(room, now)
+        elif room.phase == "whoami_submit":
+            if now - room.phase_started_at >= WHOAMI_SUBMIT_SECONDS:
+                self._whoami_submit_timeout_locked(room, now)
+        elif room.phase == "whoami_vote":
+            if now - room.phase_started_at >= WHOAMI_VOTE_SECONDS:
+                self._resolve_whoami_vote_locked(room, now)
+        elif room.phase == "whoami_guess":
+            if now - room.phase_started_at >= WHOAMI_GUESS_SECONDS:
+                self._finish_whoami_locked(room, now, guessed=False, timed_out=True)
 
     def _begin_voting_locked(self, room: Room, now: float) -> None:
         room.phase = "voting"
@@ -1136,6 +1462,12 @@ class GameStore:
             remaining_ms = int(max(0.0, FACT_GUESS_SECONDS - (now - room.phase_started_at)) * 1000)
         elif phase == "facts_reveal":
             remaining_ms = int(max(0.0, FACT_REVEAL_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "whoami_submit":
+            remaining_ms = int(max(0.0, WHOAMI_SUBMIT_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "whoami_vote":
+            remaining_ms = int(max(0.0, WHOAMI_VOTE_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "whoami_guess":
+            remaining_ms = int(max(0.0, WHOAMI_GUESS_SECONDS - (now - room.phase_started_at)) * 1000)
 
         out: dict[str, Any] = {
             "code": room.code,
@@ -1191,6 +1523,25 @@ class GameStore:
             "fact_turn_points": [],
             "facts_winner_id": None,
             "facts_summary": [],
+            "whoami_guesser_id": None,
+            "whoami_guesser_name": None,
+            "whoami_candidates": [],
+            "whoami_submitted_ids": [],
+            "whoami_submitted_count": 0,
+            "whoami_suggesters_total": 0,
+            "whoami_voted_ids": [],
+            "whoami_voted_count": 0,
+            "whoami_identity_text": None,
+            "whoami_guess": None,
+            "whoami_guessed": None,
+            "whoami_timed_out": False,
+            "whoami_winner_id": None,
+            "whoami_votes": [],
+            "whoami_constraints": {
+                "submit_seconds": WHOAMI_SUBMIT_SECONDS, "vote_seconds": WHOAMI_VOTE_SECONDS,
+                "guess_seconds": WHOAMI_GUESS_SECONDS, "max_len": WHOAMI_MAX_LEN,
+                "points_guesser": WHOAMI_POINTS_GUESSER, "points_others": WHOAMI_POINTS_OTHERS,
+            },
             "themes_left": len(self._available_themes_locked()),
             "themes_total": len(self._themes),
         }
@@ -1205,6 +1556,9 @@ class GameStore:
             "facts": None,
             "fact_guess": None,
             "fact_lie": None,
+            "is_whoami_guesser": None,
+            "whoami_candidate": None,
+            "whoami_vote": None,
         }
 
         if phase == "playing":
@@ -1273,6 +1627,40 @@ class GameStore:
                     out["fact_turn_points"] = [
                         {"id": pid, "points": pts} for pid, pts in turn_points.items() if pts
                     ]
+        elif phase in ("whoami_submit", "whoami_vote", "whoami_guess"):
+            guesser_id = room.whoami_guesser_id
+            names = {p.id: p.name for p in room.players}
+            is_guesser = bool(viewer and viewer.id == guesser_id)
+            suggesters = self._whoami_suggesters_locked(room)
+            live_cands = [c for c in room.whoami_candidates if c["id"] in names]
+            cand_ids = {c["id"] for c in live_cands}
+            out["whoami_guesser_id"] = guesser_id
+            out["whoami_guesser_name"] = names.get(guesser_id, "—") if guesser_id else None
+            out["whoami_candidates"] = [
+                {"id": c["id"], "text": c["text"], "author_name": names.get(c["id"], "—")}
+                for c in live_cands
+            ]
+            out["whoami_suggesters_total"] = len(suggesters)
+            you["is_whoami_guesser"] = is_guesser
+            if phase == "whoami_submit":
+                authors = {c["id"] for c in live_cands}
+                out["whoami_submitted_ids"] = [pid for pid in suggesters if pid in authors]
+                out["whoami_submitted_count"] = len(out["whoami_submitted_ids"])
+                if viewer and viewer.id in authors:
+                    you["whoami_candidate"] = next(c["text"] for c in live_cands if c["id"] == viewer.id)
+            elif phase == "whoami_vote":
+                # Отгадывающий не должен видеть, кто и как голосует, — только сам факт ожидания.
+                if not is_guesser:
+                    voted = [pid for pid in suggesters if room.whoami_votes.get(pid) in cand_ids]
+                    out["whoami_voted_ids"] = voted
+                    out["whoami_voted_count"] = len(voted)
+                    if viewer:
+                        vote = room.whoami_votes.get(viewer.id)
+                        you["whoami_vote"] = vote if vote in cand_ids else None
+            elif phase == "whoami_guess":
+                # Загаданный вариант видят только остальные — отгадывающий узнаёт его лишь в итогах.
+                if not is_guesser:
+                    out["whoami_identity_text"] = room.whoami_identity_text
 
         # Роль и тема — только для себя и только пока раунд не раскрыт.
         if phase in ("playing", "voting", "spy_guess", "judging") and viewer:
@@ -1309,6 +1697,29 @@ class GameStore:
                 {"id": p.id, "points": room.round_points[p.id]}
                 for p in room.players if room.round_points.get(p.id)
             ]
+        elif phase == "result" and room.mode == "whoami":
+            names = {p.id: p.name for p in room.players}
+            guesser_id = room.whoami_guesser_id
+            out["winner"] = room.winner
+            out["result_reason"] = room.result_reason
+            out["whoami_winner_id"] = room.whoami_winner_id
+            out["whoami_guesser_id"] = guesser_id
+            out["whoami_guesser_name"] = names.get(guesser_id, "—") if guesser_id else None
+            out["whoami_candidates"] = [
+                {"id": c["id"], "text": c["text"], "author_name": names.get(c["id"], "—")}
+                for c in room.whoami_candidates if c["id"] in names
+            ]
+            out["whoami_votes"] = self._whoami_votes_pub_locked(room)
+            out["whoami_identity_text"] = room.whoami_identity_text
+            out["whoami_guess"] = room.whoami_guess
+            out["whoami_guessed"] = room.whoami_guessed
+            out["whoami_timed_out"] = room.whoami_timed_out
+            out["round_points"] = [
+                {"id": p.id, "points": room.round_points[p.id]}
+                for p in room.players if room.round_points.get(p.id)
+            ]
+            if viewer:
+                you["is_whoami_guesser"] = viewer.id == guesser_id
         elif phase == "result":
             out["accused_id"] = room.accused_id
             out["theme"] = dict(room.theme) if room.theme else None

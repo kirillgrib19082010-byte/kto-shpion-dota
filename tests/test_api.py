@@ -90,7 +90,7 @@ class StaticAndHeadersTests(ApiTestBase):
         status, headers, payload = self.call("GET", "/")
         self.assertEqual(status, 200)
         html = payload.decode("utf-8")
-        self.assertIn("Кто шпион? · Два факта и ложь — Dota 2 edition", html)
+        self.assertIn("Кто шпион? · Два факта и ложь · Кто я? — Dota 2 edition", html)
         self.assertIn("/static/style.css", html)
         self.assertIn("/static/app.js", html)
         self.assertIn('id="modal"', html)
@@ -159,7 +159,10 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertEqual(data["version"], VERSION)
         self.assertEqual(data["port"], self.port)
         self.assertIsInstance(data["lan_urls"], list)
-        self.assertEqual([m["id"] for m in data["modes"]], ["spy", "facts"])
+        self.assertEqual([m["id"] for m in data["modes"]], ["spy", "facts", "whoami"])
+        self.assertEqual(
+            [m["label"] for m in data["modes"]], ["Кто шпион?", "Два факта и ложь", "Кто я?"],
+        )
         self.assertNotIn("locations", data)
         # публичного списка тем нет: только счётчики
         self.assertNotIn("themes", data)
@@ -186,9 +189,13 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertIn('data-action="judge"', js)
         for marker in (
             "/api/mode", "/api/facts", "/api/lie", "/api/facts-next",
+            "/api/whoami", "/api/whoami-vote", "/api/whoami-guess",
             'data-action="mode"', 'data-action="facts-submit"', 'data-action="lie"',
             'data-action="facts-next"', "renderFactsWriting", "renderFactsGuessing",
             "renderFactsReveal", "renderFactsResult", "renderLobby",
+            'data-action="whoami-submit"', "renderWhoamiSubmit", "renderWhoamiVote",
+            "renderWhoamiGuess", "renderWhoamiResult", "'whoami-vote'",
+            'data-action="whoami-guess"', "whoami-confirm", "Кто я?",
         ):
             self.assertIn(marker, js, marker)
         self.assertIsNone(re.search(r"info\.themes(?!_)", js))
@@ -895,6 +902,311 @@ class FactsApiTests(ApiTestBase):
         # новый игрок в разгар игры не войдёт
         status, data = self.json_call("POST", "/api/join", {"room": code, "name": "Late"})
         self.assertEqual((status, data.get("code")), (409, "conflict"))
+
+
+class WhoamiApiTests(ApiTestBase):
+    def _room(self, count: int = 4):
+        host = self.create("WhoHost")
+        code = host["code"]
+        players = [host]
+        for i in range(1, count):
+            players.append(self.join(code, f"Who{i}"))
+        return code, players
+
+    def test_mode_route_whoami(self) -> None:
+        code, players = self._room(3)
+        host, guest = players[0], players[1]
+        status, data = self.post("/api/mode", guest, mode="whoami")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/mode", host, mode="whoami")
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["mode"], "whoami")
+        self.assertEqual(st["mode_label"], "Кто я?")
+        self.assertEqual(st["phase"], "lobby")
+        status, data = self.get_state(guest, code)
+        self.assertEqual(data["state"]["mode"], "whoami")
+        self.assertEqual(data["state"]["phase"], "lobby")
+        status, data = self.post("/api/mode", host, mode="spy")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["state"]["mode"], "spy")
+
+    def test_whoami_flow_over_http(self) -> None:
+        code, players = self._room(4)
+        host = players[0]
+        # до старта игры whoami-маршруты недоступны
+        for path, extra in (
+            ("/api/whoami", {"text": "Пудж"}),
+            ("/api/whoami-vote", {"candidate_id": host["player_id"]}),
+            ("/api/whoami-guess", {"candidate_id": host["player_id"]}),
+        ):
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+
+        status, data = self.post("/api/mode", host, mode="whoami")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["mode"], "whoami")
+        self.assertEqual(data["state"]["mode_label"], "Кто я?")
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "whoami_submit")
+        self.assertEqual(st["whoami_suggesters_total"], 3)
+        guesser_id = st["whoami_guesser_id"]
+        guesser = next(p for p in players if p["player_id"] == guesser_id)
+        suggesters = [p for p in players if p["player_id"] != guesser_id]
+
+        # в фазе предложения вариантов отгадывающий не может предлагать
+        status, data = self.post("/api/whoami", guesser, text="Пудж")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        # валидация текста варианта
+        for index, body in enumerate((
+            {}, {"text": ""}, {"text": "   "}, {"text": 5},
+            {"text": "x" * 41}, {"text": ["Пудж"]}, {"text": None},
+        )):
+            status, data = self.post("/api/whoami", suggesters[index % 3], **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), body)
+
+        texts = ["Пудж", "Лион", "Антимаг"]
+        for i, p in enumerate(suggesters):
+            status, data = self.post("/api/whoami", p, text=texts[i])
+            self.assertEqual(status, 200, data)
+            st = data["state"]
+            if i < len(suggesters) - 1:
+                self.assertEqual(st["phase"], "whoami_submit")
+                self.assertEqual(st["you"]["whoami_candidate"], texts[i])
+                self.assertEqual(st["whoami_submitted_count"], i + 1)
+                self.assertEqual(st["whoami_submitted_ids"], [suggesters[k]["player_id"] for k in range(i + 1)])
+            else:
+                self.assertEqual(st["phase"], "whoami_vote")
+                self.assertEqual(st["whoami_submitted_count"], 0)
+                self.assertIsNone(st["you"]["whoami_candidate"])
+
+        # дубликат (без учёта регистра) в фазе голосования уже не пройдёт — другой код ошибки
+        status, data = self.post("/api/whoami", suggesters[0], text="пудж")
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+
+        # фаза голосования: отгадывающий не видит ни голосов, ни счётчиков, ни выбранного
+        status, data = self.get_state(guesser, code)
+        gst = data["state"]
+        self.assertEqual(gst["phase"], "whoami_vote")
+        self.assertEqual([c["text"] for c in gst["whoami_candidates"]], texts)
+        self.assertEqual(gst["whoami_suggesters_total"], 3)
+        self.assertEqual(gst["whoami_voted_count"], 0)
+        self.assertEqual(gst["whoami_voted_ids"], [])
+        self.assertEqual(gst["whoami_votes"], [])
+        self.assertIsNone(gst["whoami_identity_text"])
+        self.assertIsNone(gst["you"]["whoami_vote"])
+        self.assertTrue(gst["you"]["is_whoami_guesser"])
+        for cand in gst["whoami_candidates"]:
+            self.assertEqual(set(cand), {"id", "text", "author_name"})
+
+        status, data = self.post("/api/whoami-vote", guesser, candidate_id=suggesters[1]["player_id"])
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        for body in (
+            {}, {"candidate_id": ""}, {"candidate_id": "нет-такого"},
+            {"candidate_id": 3}, {"candidate_id": guesser_id}, {"candidate_id": None},
+        ):
+            status, data = self.post("/api/whoami-vote", suggesters[0], **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), body)
+
+        chosen_id = suggesters[1]["player_id"]
+        for i, p in enumerate(suggesters):
+            status, data = self.post("/api/whoami-vote", p, candidate_id=chosen_id)
+            self.assertEqual(status, 200, data)
+            st = data["state"]
+            if i < len(suggesters) - 1:
+                self.assertEqual(st["phase"], "whoami_vote")
+                self.assertEqual(st["you"]["whoami_vote"], chosen_id)
+                self.assertEqual(st["whoami_voted_count"], i + 1)
+                self.assertEqual(st["whoami_votes"], [])
+                # отгадывающий по-прежнему ничего не знает о голосах
+                status, gdata = self.get_state(guesser, code)
+                self.assertEqual(gdata["state"]["phase"], "whoami_vote")
+                self.assertEqual(gdata["state"]["whoami_voted_count"], 0)
+                self.assertEqual(gdata["state"]["whoami_voted_ids"], [])
+                self.assertEqual(gdata["state"]["whoami_votes"], [])
+                self.assertIsNone(gdata["state"]["whoami_identity_text"])
+            else:
+                self.assertEqual(st["phase"], "whoami_guess")
+                self.assertEqual(st["whoami_votes"], [])
+                self.assertEqual(st["whoami_voted_ids"], [])
+
+        # фаза отгадывания: остальные видят загаданный вариант, отгадывающий — нет
+        for p in suggesters:
+            status, data = self.get_state(p, code)
+            self.assertEqual(data["state"]["phase"], "whoami_guess")
+            self.assertEqual(data["state"]["whoami_identity_text"], "Лион")
+            self.assertIsNone(data["state"]["whoami_guessed"])
+            self.assertIsNone(data["state"]["whoami_guess"])
+        status, data = self.get_state(guesser, code)
+        gst = data["state"]
+        self.assertEqual(gst["phase"], "whoami_guess")
+        self.assertIsNone(gst["whoami_identity_text"])
+        self.assertIsNone(gst["whoami_guessed"])
+        self.assertIsNone(gst["whoami_guess"])
+        self.assertEqual(gst["whoami_votes"], [])
+        self.assertIsNone(gst["you"]["whoami_vote"])
+        self.assertGreater(gst["phase_remaining_ms"], 0)
+        for cand in gst["whoami_candidates"]:
+            self.assertEqual(set(cand), {"id", "text", "author_name"})
+
+        status, data = self.post("/api/whoami-guess", suggesters[0], candidate_id=chosen_id)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        for body in (
+            {}, {"candidate_id": "нет-такого"}, {"candidate_id": None}, {"candidate_id": 7},
+        ):
+            status, data = self.post("/api/whoami-guess", guesser, **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), body)
+
+        status, data = self.post("/api/whoami-guess", guesser, candidate_id=chosen_id)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "result")
+        self.assertTrue(st["whoami_guessed"])
+        self.assertFalse(st["whoami_timed_out"])
+        self.assertEqual(st["whoami_identity_text"], "Лион")
+        self.assertEqual(st["whoami_guess"], "Лион")
+        self.assertEqual(st["whoami_winner_id"], guesser_id)
+        self.assertEqual(st["winner"], guesser_id)
+        self.assertEqual(st["result_reason"], f"Победил {guesser['name']}: 3 очка за игру!")
+        self.assertEqual(st["round_points"], [{"id": guesser_id, "points": 3}])
+        expected_scores = {p["name"]: (3 if p["player_id"] == guesser_id else 0) for p in players}
+        self.assertEqual({p["name"]: p["score"] for p in st["players"]}, expected_scores)
+        self.assertEqual(len(st["whoami_votes"]), 3)
+        self.assertEqual(
+            {v["voter_id"]: v["candidate_id"] for v in st["whoami_votes"]},
+            {p["player_id"]: chosen_id for p in suggesters},
+        )
+        # итог одинаково виден всем
+        for p in players:
+            status, data = self.get_state(p, code)
+            rst = data["state"]
+            self.assertEqual(rst["phase"], "result")
+            self.assertEqual(rst["whoami_identity_text"], "Лион")
+            self.assertEqual(rst["winner"], guesser_id)
+            self.assertEqual(rst["whoami_guess"], "Лион")
+            self.assertTrue(rst["whoami_guessed"])
+            self.assertEqual(rst["you"]["is_whoami_guesser"], p["player_id"] == guesser_id)
+
+        # после итогов whoami-действия недоступны
+        for path, body in (
+            ("/api/whoami", {"text": "Пудж"}),
+            ("/api/whoami-vote", {"candidate_id": chosen_id}),
+            ("/api/whoami-guess", {"candidate_id": chosen_id}),
+        ):
+            status, data = self.post(path, suggesters[0], **body)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+
+        # в лобби: очки и режим сохраняются, поля раунда очищены
+        status, data = self.post("/api/to-lobby", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["mode"], "whoami")
+        self.assertEqual(st["round_number"], 1)
+        self.assertEqual({p["name"]: p["score"] for p in st["players"]}, expected_scores)
+        self.assertEqual(st["whoami_candidates"], [])
+        self.assertIsNone(st["whoami_guesser_id"])
+        self.assertIsNone(st["whoami_identity_text"])
+        # переключение на шпиона сбрасывает очки и убирает whoami-поля
+        status, data = self.post("/api/mode", host, mode="spy")
+        self.assertEqual(status, 200)
+        self.assertEqual([p["score"] for p in data["state"]["players"]], [0, 0, 0, 0])
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["phase"], "playing")
+        self.assertEqual(data["state"]["whoami_candidates"], [])
+        self.assertIsNone(data["state"]["whoami_guesser_id"])
+        self.assertIsNone(data["state"]["whoami_identity_text"])
+        self.assertEqual(data["state"]["whoami_votes"], [])
+        self.assertIsNone(data["state"]["you"]["is_whoami_guesser"])
+        self.assertIsNone(data["state"]["you"]["whoami_candidate"])
+        self.assertIsNone(data["state"]["you"]["whoami_vote"])
+
+    def test_whoami_conflicts_in_spy_mode(self) -> None:
+        code, players = self._room(3)
+        host, guest = players[0], players[1]
+        status, data = self.post("/api/start", host)
+        self.assertEqual(data["state"]["phase"], "playing")
+        checks = [
+            ("/api/whoami", {"text": "Пудж"}),
+            ("/api/whoami-vote", {"candidate_id": guest["player_id"]}),
+            ("/api/whoami-guess", {"candidate_id": guest["player_id"]}),
+        ]
+        for path, extra in checks:
+            status, data = self.post(path, guest, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        # сменить игру в активном раунде нельзя даже хосту
+        status, data = self.post("/api/mode", host, mode="whoami")
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        # и в фактовой игре тоже
+        code_f, players_f = self._room(3)
+        self.post("/api/mode", players_f[0], mode="facts")
+        self.post("/api/start", players_f[0])
+        for path, extra in checks:
+            status, data = self.post(path, players_f[1], **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        status, data = self.post("/api/mode", players_f[0], mode="whoami")
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        # новый игрок в разгар whoami-игры не войдёт
+        code_w, players_w = self._room(3)
+        self.post("/api/mode", players_w[0], mode="whoami")
+        self.post("/api/start", players_w[0])
+        status, data = self.json_call("POST", "/api/join", {"room": code_w, "name": "Late"})
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+
+    def test_whoami_wrong_guess_over_http(self) -> None:
+        code, players = self._room(3)
+        host = players[0]
+        self.post("/api/mode", host, mode="whoami")
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        guesser_id = data["state"]["whoami_guesser_id"]
+        guesser = next(p for p in players if p["player_id"] == guesser_id)
+        others = [p for p in players if p["player_id"] != guesser_id]
+        for p, text in zip(others, ["Пудж", "Лион"]):
+            status, data = self.post("/api/whoami", p, text=text)
+            self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["phase"], "whoami_vote")
+        status, data = self.post("/api/whoami-vote", others[0], candidate_id=others[0]["player_id"])
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["phase"], "whoami_vote")
+        # свой голос можно поменять, пока не проголосовали все
+        status, data = self.post("/api/whoami-vote", others[0], candidate_id=others[1]["player_id"])
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/whoami-vote", others[0], candidate_id=others[0]["player_id"])
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/whoami-vote", others[1], candidate_id=others[0]["player_id"])
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["phase"], "whoami_guess")
+        # отгадывающий ошибается
+        status, data = self.post("/api/whoami-guess", guesser, candidate_id=others[1]["player_id"])
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "result")
+        self.assertFalse(st["whoami_guessed"])
+        self.assertFalse(st["whoami_timed_out"])
+        self.assertEqual(st["whoami_guess"], "Лион")
+        self.assertEqual(st["whoami_identity_text"], "Пудж")
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["whoami_winner_id"])
+        self.assertEqual(
+            st["result_reason"],
+            f"Ничья: {others[0]['name']}, {others[1]['name']} — по 1 очку за игру!",
+        )
+        self.assertEqual(
+            {x["id"]: x["points"] for x in st["round_points"]},
+            {others[0]["player_id"]: 1, others[1]["player_id"]: 1},
+        )
+        self.assertEqual(
+            {p["name"]: p["score"] for p in st["players"]},
+            {p["name"]: (0 if p["player_id"] == guesser_id else 1) for p in players},
+        )
+        self.assertEqual(
+            {v["voter_id"]: v["candidate_id"] for v in st["whoami_votes"]},
+            {others[0]["player_id"]: others[0]["player_id"], others[1]["player_id"]: others[0]["player_id"]},
+        )
 
 
 class PortEnvTests(unittest.TestCase):

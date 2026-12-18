@@ -62,6 +62,9 @@ ACTION_ROUTES = {
     "/api/facts",
     "/api/lie",
     "/api/facts-next",
+    "/api/whoami",
+    "/api/whoami-vote",
+    "/api/whoami-guess",
     "/api/to-lobby",
     "/api/leave",
 }
@@ -272,6 +275,12 @@ class GameRequestHandler(BaseHTTPRequestHandler):
             state = store.guess_lie(code, player_id, token, data.get("index"))
         elif path == "/api/facts-next":
             state = store.next_fact(code, player_id, token)
+        elif path == "/api/whoami":
+            state = store.submit_whoami_candidate(code, player_id, token, data.get("text"))
+        elif path == "/api/whoami-vote":
+            state = store.vote_whoami(code, player_id, token, data.get("candidate_id"))
+        elif path == "/api/whoami-guess":
+            state = store.guess_whoami(code, player_id, token, data.get("candidate_id"))
         elif path == "/api/to-lobby":
             state = store.to_lobby(code, player_id, token)
         elif path == "/api/leave":

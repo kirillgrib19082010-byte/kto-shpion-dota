@@ -26,7 +26,9 @@
     busy: false,
     offline: false,
     toastTimer: null,
-    factsDraft: null
+    factsDraft: null,
+    whoamiDraft: null,
+    whoamiPick: null
   };
 
   // ------------------------------------------------------------------ //
@@ -188,10 +190,12 @@
     state.room = st;
     state.deadline = st.phase_remaining_ms == null ? 0 : Date.now() + st.phase_remaining_ms;
     if (st.phase !== 'facts_writing') state.factsDraft = null;
+    if (st.phase !== 'whoami_submit') state.whoamiDraft = null;
     var phaseKey = st.code + ':' + st.phase + ':' + st.round_number;
     if (phaseKey !== state.phaseKey) {
       state.phaseKey = phaseKey;
       state.scrollNext = true;
+      state.whoamiPick = null;
     }
     var key = stateKey(st);
     if (key !== state.lastKey) {
@@ -369,7 +373,7 @@
   function rulesHtml() {
     var total = state.info && state.info.themes_total != null ? state.info.themes_total : 208;
     return '' +
-      '<p><b>В комнате две игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь.</p>' +
+      '<p><b>В комнате три игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь. «Кто я?» — остальные придумывают и голосуют, кем является отгадывающий, а он угадывает это вопросами «да/нет».</p>' +
       '<p><b>Кто шпион?</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам. Полного списка тем не видит никто: тема раскрывается только в конце раунда.</p>' +
       '<ol>' +
       '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
@@ -379,7 +383,7 @@
       '<li><b>Шпион ушёл от ответа.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
       '</ol>' +
       '<p><b>Очки в «Кто шпион?».</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
-      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2. В игре «Два факта и ложь» темы не расходуются.</p>' +
+      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2. В играх «Два факта и ложь» и «Кто я?» темы не расходуются.</p>' +
       '<p><b>Два факта и ложь.</b></p>' +
       '<ol>' +
       '<li><b>Пишем факты.</b> У каждого есть 3 минуты, чтобы написать о себе три утверждения про Dota 2: два правдивых и одно ложное. Ложное утверждение нужно отметить. Пока не пришлют факты все, свои можно менять.</li>' +
@@ -387,7 +391,14 @@
       '<li><b>Разоблачение.</b> Все видят, где была ложь, кто что выбрал и кто сколько очков получил. Хост открывает следующую карточку, или она переключается сама через 45 секунд.</li>' +
       '</ol>' +
       '<p><b>Очки в «Два фактах и лжи».</b> Кто угадал ложь — <b>+1</b>. Автор получает <b>+1</b> за каждого, кто поверил в его ложь и выбрал правдивое утверждение. Кто не успел выбрать — не приносит очков ни себе, ни автору. После всех карточек побеждает тот, у кого больше всех очков за игру; при равенстве — ничья.</p>' +
-      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать.</p>';
+      '<p><b>Кто я?</b></p>' +
+      '<ol>' +
+      '<li><b>Варианты.</b> Случайный игрок становится отгадывающим — он не знает, кем является. Остальные за 90 секунд присылают по одному варианту, кем он может быть: герой, предмет, кто угодно из Dota 2. Пока варианты не прислали все, свой можно менять.</li>' +
+      '<li><b>Голосование.</b> Остальные за 45 секунд голосуют, какой вариант станет загаданным; можно передумать, пока не проголосуют все. При равенстве голосов или если никто не голосовал вариант выбирается случайно. Отгадывающий не видит ни голосов, ни счётчиков, ни выбранного варианта — только список вариантов.</li>' +
+      '<li><b>Отгадывание.</b> Отгадывающий задаёт остальным вопросы, на которые можно ответить только «да» или «нет». Остальные видят загаданный вариант и честно отвечают. В конце у отгадывающего есть один финальный ответ — выбрать вариант из списка.</li>' +
+      '</ol>' +
+      '<p><b>Очки в «Кто я?».</b> Угадал — <b>+3</b> отгадывающему. Не угадал или не успел за 3 минуты — по <b>+1</b> каждому из остальных. Если никто не успел предложить варианты, игра заканчивается без очков. Если отгадывающий выходит из комнаты, игра отменяется.</p>' +
+      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать. В «Кто я?» задавай вопросы от общего к частному: сначала категория, потом сторона, роль и способности.</p>';
   }
 
   function handleAction(action, data, formEl) {
@@ -438,7 +449,7 @@
         postAction('/api/settings', { round_seconds: Number(data.seconds) });
         break;
       case 'mode':
-        if (data.mode === 'spy' || data.mode === 'facts') postAction('/api/mode', { mode: data.mode });
+        if (data.mode === 'spy' || data.mode === 'facts' || data.mode === 'whoami') postAction('/api/mode', { mode: data.mode });
         break;
       case 'facts-submit': {
         var claims = [];
@@ -478,6 +489,36 @@
       }
       case 'facts-next':
         postAction('/api/facts-next', null);
+        break;
+      case 'whoami-submit': {
+        var whoInput = $('whoami-input');
+        var whoText = whoInput ? String(whoInput.value || '').trim() : '';
+        if (!whoText) {
+          setFormError('whoami', 'Напиши вариант, кем может быть отгадывающий.');
+          if (whoInput) whoInput.focus();
+          return;
+        }
+        setFormError('whoami', '');
+        var hadWho = !!(state.room && state.room.you && state.room.you.whoami_candidate);
+        postAction('/api/whoami', { text: whoText }, hadWho ? 'Вариант обновлён' : 'Вариант отправлен');
+        break;
+      }
+      case 'whoami-vote':
+        if (data.cid && !(state.room && state.room.you && state.room.you.whoami_vote === data.cid)) {
+          postAction('/api/whoami-vote', { candidate_id: data.cid });
+        }
+        break;
+      case 'whoami-pick':
+        if (data.cid) {
+          state.whoamiPick = data.cid;
+          render();
+        }
+        break;
+      case 'whoami-guess':
+        if (data.cid) {
+          state.whoamiPick = data.cid;
+          postAction('/api/whoami-guess', { candidate_id: data.cid });
+        }
         break;
       case 'start':
         postAction('/api/start', null);
@@ -526,6 +567,7 @@
     var youId = room.you.id;
     var askerId = room.turn ? room.turn.asker_id : null;
     var factAuthorId = opts.highlightFactAuthor || null;
+    var guesserId = opts.guesserId || null;
     var votedMap = {};
     (opts.votedIds || room.voted_ids || []).forEach(function (id) { votedMap[id] = true; });
     var html = '<ul class="player-list">';
@@ -534,6 +576,7 @@
       if (p.id === youId) cls += ' is-you';
       if (opts.highlightAsker && p.id === askerId) cls += ' is-asker';
       if (factAuthorId && p.id === factAuthorId) cls += ' is-fact-author';
+      if (guesserId && p.id === guesserId) cls += ' is-asker';
       html += '<li class="' + cls + '">';
       html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
       html += '<div class="player-info"><div class="player-name">' + esc(p.name);
@@ -541,6 +584,7 @@
       if (p.id === youId) html += '<span class="you-tag">Ты</span>';
       if (opts.highlightAsker && p.id === askerId) html += '<span class="asker-mark">спрашивает</span>';
       if (factAuthorId && p.id === factAuthorId) html += '<span class="fact-mark">автор</span>';
+      if (guesserId && p.id === guesserId) html += '<span class="asker-mark">отгадывает</span>';
       html += '</div>';
       if (opts.subHtml) html += '<div class="player-sub">' + opts.subHtml(p) + '</div>';
       html += '</div>';
@@ -582,9 +626,9 @@
     var themesLeft = info.themes_left != null ? info.themes_left : themeTotal;
     var html = '';
     html += '<section class="hero">';
-    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК · 2 игры</span>';
+    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК · 3 игры</span>';
     html += '<h1 class="hero-title">Кто шпион? <span class="text-radiant">Dota 2</span> <span class="text-dire">edition</span></h1>';
-    html += '<p class="hero-lead">Две игры для компании по Dota 2. «Кто шпион?» — все мирные знают тему, а шпион вычисляет её по вашим ответам. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где подвох. Играйте с телефонов или ПК в одной комнате.</p>';
+    html += '<p class="hero-lead">Три игры для компании по Dota 2. «Кто шпион?» — все мирные знают тему, а шпион вычисляет её по вашим ответам. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где подвох. «Кто я?» — остальные придумывают и голосуют, кем ты являешься, а ты отгадываешь это вопросами «да/нет». Играйте с телефонов или ПК в одной комнате.</p>';
     html += '</section>';
 
     if (themesLeft <= 0) {
@@ -613,7 +657,7 @@
     html += '<div class="home-steps">';
     html += '<div class="step-card"><span class="step-num">1</span><div><b>Создай комнату</b><p>Хост открывает игру на компьютере и получает код из 4 букв.</p></div></div>';
     html += '<div class="step-card"><span class="step-num">2</span><div><b>Позови друзей</b><p>Друзья открывают ссылку или вводят код на телефонах — в той же Wi-Fi сети или по общей ссылке.</p></div></div>';
-    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?» или «Два факта и ложь». Очки копятся в комнате.</p></div></div>';
+    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?», «Два факта и ложь» или «Кто я?». Очки копятся в комнате.</p></div></div>';
     html += '</div>';
 
     appEl.innerHTML = html;
@@ -673,7 +717,7 @@
 
     html += '<section class="card lobby-card">';
     html += '<div><div class="field-label">Игра</div><div class="seg seg-mode">';
-    [['spy', 'Кто шпион?'], ['facts', 'Два факта и ложь']].forEach(function (m) {
+    [['spy', 'Кто шпион?'], ['facts', 'Два факта и ложь'], ['whoami', 'Кто я?']].forEach(function (m) {
       var active = room.mode === m[0] ? ' active' : '';
       html += '<button type="button" class="seg-btn' + active + '" data-action="mode" data-mode="' + m[0] + '"' + (isHost ? '' : ' disabled') + '>' + m[1] + '</button>';
     });
@@ -682,7 +726,9 @@
     html += '</div>';
 
     var isFacts = room.mode === 'facts';
-    if (!isFacts) {
+    var isWhoami = room.mode === 'whoami';
+    var isCustom = isFacts || isWhoami;
+    if (!isCustom) {
       html += '<div><div class="field-label">Длительность обсуждения</div><div class="seg">';
       (room.settings.round_choices || []).forEach(function (sec) {
         var label = sec === 180 ? '3 минуты' : sec === 300 ? '5 минут' : '8 минут';
@@ -696,16 +742,16 @@
 
     if (isHost) {
       var enoughPlayers = room.players.length >= room.min_players;
-      var canStart = enoughPlayers && (isFacts || !noThemes);
-      var startLabel = isFacts ? 'Начать игру' : 'Начать раунд';
+      var canStart = enoughPlayers && (isCustom || !noThemes);
+      var startLabel = isCustom ? 'Начать игру' : 'Начать раунд';
       html += '<button type="button" class="btn primary big wide" data-action="start"' + (canStart ? '' : ' disabled') + '>' + startLabel + '</button>';
       if (!enoughPlayers) {
         html += '<p class="hint">Кнопка станет активной, когда наберётся ' + esc(room.min_players) + ' игрока.</p>';
-      } else if (!isFacts && noThemes) {
-        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы. В «Два факта и ложь» темы не нужны.</p>';
+      } else if (!isCustom && noThemes) {
+        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы. В «Два факта и ложь» и «Кто я?» темы не нужны.</p>';
       }
     } else {
-      var waitText = isFacts ? 'Ждём, пока хост начнёт игру. Пока можно повторить правила.' : 'Ждём, пока хост начнёт раунд. Пока можно повторить правила.';
+      var waitText = isCustom ? 'Ждём, пока хост начнёт игру. Пока можно повторить правила.' : 'Ждём, пока хост начнёт раунд. Пока можно повторить правила.';
       html += '<div class="waiting-box"><span class="pulse-dot"></span><span>' + waitText + '</span></div>';
     }
 
@@ -715,6 +761,13 @@
       html += '<div><b>1.</b> Каждый пишет о себе три утверждения про Dota 2: два правдивых и одно ложное — и тайно отмечает, где ложь. На это 3 минуты.</div>';
       html += '<div><b>2.</b> Авторы по очереди показывают свои тройки. Остальные за 45 секунд угадывают, какое утверждение ложное; можно передумать, пока не ответят все.</div>';
       html += '<div><b>3.</b> Угадал ложь — +1. Автор получает +1 за каждого, кто поверил в его ложь. После всех карточек побеждает тот, у кого больше всех очков за игру.</div>';
+      html += '</div>';
+    } else if (isWhoami) {
+      html += '<p class="hint">Игра «Кто я?»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<div class="mini-rules">';
+      html += '<div><b>1.</b> Случайный игрок становится отгадывающим — он не знает, кем является. Остальные за 90 секунд присылают по одному варианту, кем он может быть: герой, предмет, кто угодно из Dota 2.</div>';
+      html += '<div><b>2.</b> Все, кроме отгадывающего, за 45 секунд голосуют, какой вариант станет загаданным. Отгадывающий не видит голосов и выбранного варианта — только список.</div>';
+      html += '<div><b>3.</b> Отгадывающий спрашивает «да/нет» и в конце выбирает вариант. Угадал — +3 очка ему. Не угадал или не успел — по +1 каждому из остальных.</div>';
       html += '</div>';
     } else {
       html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось: <b>' + esc(themesLeft) + '</b>. Использованные темы не возвращаются.</p>';
@@ -1345,6 +1398,329 @@
   }
 
   // ------------------------------------------------------------------ //
+  //  «Кто я?»: общие куски                                               //
+  // ------------------------------------------------------------------ //
+
+  function ensureWhoamiDraft() {
+    var room = state.room;
+    if (!room) return null;
+    if (!state.whoamiDraft || state.whoamiDraft.code !== room.code || state.whoamiDraft.round !== room.round_number) {
+      state.whoamiDraft = {
+        code: room.code,
+        round: room.round_number,
+        text: room.you.whoami_candidate || ''
+      };
+    }
+    return state.whoamiDraft;
+  }
+
+  function whoamiCandBtn(c, i, action, selected, mark, subHtml) {
+    var html = '<button type="button" class="claim-item selectable' + (selected ? ' selected' : '') + '" data-action="' + action + '" data-cid="' + esc(c.id) + '">';
+    html += '<span class="fact-num">' + (i + 1) + '</span>';
+    html += '<span class="claim-body"><span class="claim-text">' + esc(c.text) + '</span>';
+    html += '<span class="whoami-cand-author">' + subHtml + '</span></span>';
+    html += '<span class="claim-mark">' + esc(mark) + '</span>';
+    html += '</button>';
+    return html;
+  }
+
+  function whoamiCandStatic(c, i, opts) {
+    opts = opts || {};
+    var html = '<div class="claim-item static' + (opts.chosen ? ' is-chosen' : '') + '">';
+    html += '<span class="fact-num">' + (i + 1) + '</span>';
+    html += '<div class="claim-body"><div class="claim-text">' + esc(c.text) + '</div>';
+    html += '<div class="whoami-cand-author">предложил(а): ' + esc(c.author_name) + (opts.mine ? ' · это ты' : '') + '</div>';
+    if (opts.voters) {
+      if (opts.voters.length) {
+        html += '<div class="votes-wrap whoami-voters">' + opts.voters.map(function (v) {
+          return '<span class="vote-chip">' + esc(v.voter_name) + '</span>';
+        }).join('') + '</div>';
+      } else {
+        html += '<div class="claim-none">Никто не голосовал.</div>';
+      }
+    }
+    html += '</div>';
+    if (opts.chosen) html += '<span class="claim-tag chosen">загадан</span>';
+    html += '</div>';
+    return html;
+  }
+
+  function whoamiPlayersAside(room, legendHtml, opts) {
+    opts = opts || {};
+    return '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(room.players.length) + '</span></h2></div>' +
+      playersListHtml(room, opts) +
+      (legendHtml ? '<div class="legend">' + legendHtml + '</div>' : '') + '</aside>';
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Кто я?»: предложение вариантов                                    //
+  // ------------------------------------------------------------------ //
+
+  function renderWhoamiSubmit(room) {
+    var you = room.you;
+    var isGuesser = !!you.is_whoami_guesser;
+    var guesserName = room.whoami_guesser_name || playerName(room, room.whoami_guesser_id);
+    var maxLen = (room.whoami_constraints && room.whoami_constraints.max_len) || 40;
+    var submitted = room.whoami_submitted_count || 0;
+    var total = room.whoami_suggesters_total || Math.max(0, room.players.length - 1);
+    var pct = total ? Math.round((submitted / total) * 100) : 0;
+    var cands = room.whoami_candidates || [];
+
+    var html = gameHead(room, 'Кто я? · Варианты', 'whoami');
+    html += '<div class="game-grid"><div class="game-main">';
+    if (isGuesser) {
+      html += '<section class="card guess-card whoami-card">';
+      html += '<div class="vote-head"><div><div class="eyebrow">Ты отгадываешь</div><h2>Ты — загадка для остальных</h2>';
+      html += '<p class="hint">Остальные придумывают, кем ты можешь быть, и скоро проголосуют, какой вариант станет загаданным. Ты видишь только список вариантов — какой из них выберут, узнаешь, когда придёт время отгадывать.</p></div>';
+      html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на варианты</div></div></div>';
+      html += '<div class="vote-progress"><span>Прислали варианты: <b>' + esc(submitted) + ' из ' + esc(total) + '</b></span><span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+      if (cands.length) {
+        html += '<div class="claim-list whoami-cands">';
+        cands.forEach(function (c, i) { html += whoamiCandStatic(c, i, {}); });
+        html += '</div>';
+      } else {
+        html += '<p class="hint">Пока никто не предложил вариант. Как только кто-то пришлёт вариант, он появится здесь.</p>';
+      }
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока остальные предложат варианты…</span></div>';
+      html += '</section>';
+      html += '<section class="card tip-card"><b>Твоя задача</b><p>Когда остальные выберут, кем ты будешь, ты сможешь задавать им вопросы, на которые можно ответить только «да» или «нет». Например: «Я герой?», «Я из Radiant?», «Я предмет?». Потом выбери вариант из списка — попытка одна.</p></section>';
+    } else {
+      var saved = you.whoami_candidate || '';
+      var draft = state.whoamiDraft;
+      var value = (draft && draft.code === room.code && draft.round === room.round_number) ? draft.text : saved;
+      html += '<form class="card facts-form-card whoami-form-card" data-action="whoami-submit" novalidate autocomplete="off">';
+      html += '<div class="vote-head"><div><div class="eyebrow">Кто я? · Предлагаем варианты</div><h2>Кем может быть ' + esc(guesserName) + '?</h2>';
+      html += '<p class="hint">Придумай один вариант, кем может быть ' + esc(guesserName) + ' в мире Dota 2: герой, предмет, игрок — что угодно. Когда варианты пришлют все, вы проголосуете, какой из них станет загаданным.</p></div>';
+      html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на варианты</div></div></div>';
+      html += '<div class="vote-progress"><span>Прислали варианты: <b>' + esc(submitted) + ' из ' + esc(total) + '</b></span><span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+      html += '<label class="field-label" for="whoami-input">Твой вариант</label>';
+      html += '<input class="input whoami-input" id="whoami-input" maxlength="' + esc(maxLen) + '" placeholder="Например: Pudge, Invoker, Aegis…" value="' + esc(value) + '" autocapitalize="sentences">';
+      html += '<button type="submit" class="btn primary big wide">' + (saved ? 'Обновить вариант' : 'Предложить вариант') + '</button>';
+      html += '<p class="hint error" id="whoami-err"></p>';
+      if (saved) {
+        html += '<p class="hint facts-saved">Вариант сохранён: «' + esc(saved) + '». Пока не пришлют варианты все, его можно изменить.</p>';
+      } else {
+        html += '<p class="hint">Один игрок — один вариант, до ' + esc(maxLen) + ' символов. Если не все успеют, в голосование попадут только присланные варианты.</p>';
+      }
+      if (cands.length) {
+        html += '<div class="whoami-submitted"><div class="field-label">Уже предложили</div><div class="votes-wrap">';
+        cands.forEach(function (c) {
+          html += '<span class="vote-chip whoami-chip' + (c.id === you.id ? ' own' : '') + '">' + esc(c.text) + ' <span class="chip-author">— ' + esc(c.author_name) + (c.id === you.id ? ' (ты)' : '') + '</span></span>';
+        });
+        html += '</div></div>';
+      }
+      html += '</form>';
+      html += '<section class="card tip-card"><b>Как придумать вариант</b><p>Подойдёт кто или что угодно из Dota 2: герой (Pudge, Invoker), предмет (Aegis, Rapier), персонаж или игрок. Выбирайте варианты, которые интересно отгадывать вопросами «да/нет».</p></section>';
+    }
+    html += '</div>';
+    html += whoamiPlayersAside(room, '<span class="voted-mark">✓</span> уже предложил вариант · «отгадывает» — не предлагает',
+      { showVoted: true, votedIds: room.whoami_submitted_ids, guesserId: room.whoami_guesser_id });
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Кто я?»: голосование за загаданный вариант                        //
+  // ------------------------------------------------------------------ //
+
+  function renderWhoamiVote(room) {
+    var you = room.you;
+    var isGuesser = !!you.is_whoami_guesser;
+    var guesserName = room.whoami_guesser_name || playerName(room, room.whoami_guesser_id);
+    var cands = room.whoami_candidates || [];
+    var voted = room.whoami_voted_count || 0;
+    var total = room.whoami_suggesters_total || Math.max(0, room.players.length - 1);
+    var pct = total ? Math.round((voted / total) * 100) : 0;
+
+    var html = gameHead(room, 'Кто я? · Голосование', 'whoami');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card guess-card whoami-card">';
+    if (isGuesser) {
+      html += '<div class="vote-head"><div><div class="eyebrow">Ты отгадываешь</div><h2>Остальные выбирают, кем ты будешь</h2>';
+      html += '<p class="hint">Сейчас они голосуют, какой из вариантов станет загаданным. Кто за что голосует и какой вариант лидирует, тебе не покажут. Ты узнаешь загаданное, когда начнёшь задавать вопросы «да/нет».</p></div>';
+      html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на голосование</div></div></div>';
+      html += '<div class="claim-list whoami-cands">';
+      cands.forEach(function (c, i) { html += whoamiCandStatic(c, i, {}); });
+      html += '</div>';
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока остальные проголосуют…</span></div>';
+      html += '</section>';
+      html += '<section class="card tip-card"><b>Готовься</b><p>Как только голосование закончится, ты сможешь спрашивать у остальных: «Я герой?», «Я предмет?», «Я ношу это с собой?». Отвечать они будут только «да» или «нет». Потом у тебя будет один финальный ответ.</p></section>';
+    } else {
+      html += '<div class="vote-head"><div><div class="eyebrow">Кто я? · Голосование</div><h2>Какой вариант загадываем?</h2>';
+      html += '<p class="hint">Выбери, кем станет <b>' + esc(guesserName) + '</b>. Он не увидит, кто за что голосует и какой вариант выбран, — только список вариантов. Как только проголосуют все, начнётся отгадывание.</p></div>';
+      html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на голосование</div></div></div>';
+      html += '<div class="vote-progress"><span>Проголосовали: <b>' + esc(voted) + ' из ' + esc(total) + '</b></span><span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+      html += '<div class="claim-list whoami-cands">';
+      cands.forEach(function (c, i) {
+        var selected = you.whoami_vote === c.id;
+        html += whoamiCandBtn(c, i, 'whoami-vote', selected, selected ? 'твой выбор' : 'выбрать',
+          'предложил(а): ' + esc(c.author_name) + (c.id === you.id ? ' · это ты' : ''));
+      });
+      html += '</div>';
+      if (you.whoami_vote) {
+        var myCand = null;
+        cands.forEach(function (c) { if (c.id === you.whoami_vote) myCand = c; });
+        html += '<p class="hint judge-hint">Ты выбрал(а): <b>' + esc(myCand ? myCand.text : '—') + '</b>. Можно передумать, пока не проголосуют все.</p>';
+      } else {
+        html += '<p class="hint judge-hint">Выбери вариант, который станет загаданным. Если никто не успеет или голоса разделятся, вариант выберется случайно.</p>';
+      }
+      html += '</section>';
+      html += '<section class="card tip-card"><b>Как голосовать</b><p>Выбирай вариант, который интереснее всего отгадывать вопросами «да/нет» и на который можно ответить только «да» или «нет». Если все проголосуют раньше времени, голосование сразу закончится.</p></section>';
+    }
+    html += '</div>';
+    html += whoamiPlayersAside(room, '<span class="voted-mark">✓</span> уже проголосовал · «отгадывает» — не голосует',
+      { showVoted: true, votedIds: room.whoami_voted_ids, guesserId: room.whoami_guesser_id });
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Кто я?»: отгадывание                                              //
+  // ------------------------------------------------------------------ //
+
+  function renderWhoamiGuess(room) {
+    var you = room.you;
+    var isGuesser = !!you.is_whoami_guesser;
+    var guesserName = room.whoami_guesser_name || playerName(room, room.whoami_guesser_id);
+    var cands = room.whoami_candidates || [];
+    var identity = room.whoami_identity_text || '';
+    var pick = state.whoamiPick;
+
+    var html = gameHead(room, 'Кто я? · Отгадывание', 'whoami');
+    html += '<div class="game-grid"><div class="game-main">';
+    if (isGuesser) {
+      var pickCand = null;
+      cands.forEach(function (c) { if (c.id === pick) pickCand = c; });
+      html += '<section class="card guess-card whoami-card">';
+      html += '<div class="vote-head"><div><div class="eyebrow">Ты отгадываешь</div><h2>Кто ты?</h2>';
+      html += '<p class="hint">Остальные уже выбрали, кем ты будешь, но тебе это не покажут. Задавай им вопросы, на которые можно ответить только «да» или «нет»: «Я герой?», «Я из Radiant?», «Я предмет?». Когда будешь готов(а), выбери вариант и подтверди ответ — попытка одна.</p></div>';
+      html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на ответ</div></div></div>';
+      html += '<div class="claim-list whoami-cands">';
+      cands.forEach(function (c, i) {
+        var selected = pick === c.id;
+        html += whoamiCandBtn(c, i, 'whoami-pick', selected, selected ? 'твой ответ' : 'выбрать',
+          'предложил(а): ' + esc(c.author_name));
+      });
+      html += '</div>';
+      if (pickCand) {
+        html += '<p class="hint judge-hint">Ты выбираешь: <b>' + esc(pickCand.text) + '</b>. Если это правильный ответ — <b>+3 очка</b>, если нет — по <b>+1 очку</b> остальным. Передумать после подтверждения будет нельзя.</p>';
+      } else {
+        html += '<p class="hint judge-hint">Сначала выбери вариант, кем ты являешься. Угадаешь — <b>+3 очка</b>, не угадаешь — по <b>+1 очку</b> каждому из остальных.</p>';
+      }
+      html += '<button type="button" class="btn primary big wide whoami-confirm"' + (pickCand ? '' : ' disabled') + ' data-action="whoami-guess" data-cid="' + esc(pickCand ? pickCand.id : '') + '">' + (pickCand ? 'Я — ' + esc(pickCand.text) + '! Это мой финальный ответ' : 'Сначала выбери вариант') + '</button>';
+      html += '</section>';
+      html += '<section class="card tip-card"><b>Совет</b><p>Не спеши с финальным ответом: сначала сузь круг вопросов. Спрашивай про категорию (герой, предмет, способность), сторону (Radiant / Dire), роль и способности. Когда останется один-два варианта — выбирай.</p></section>';
+    } else {
+      html += '<section class="card guess-card whoami-card whoami-reveal-card">';
+      html += '<div class="vote-head"><div><div class="eyebrow">Загаданный ответ · это знаете только вы</div><h2><span class="whoami-identity">' + esc(identity || '—') + '</span></h2>';
+      html += '<p class="hint"><b>' + esc(guesserName) + '</b> пока не знает, кто он. Отвечай на его вопросы только «да» или «нет» — вслух или в общем чате. Не подсказывай слишком явно!</p></div>';
+      html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на ответ</div></div></div>';
+      html += '<div class="claim-list whoami-cands">';
+      cands.forEach(function (c, i) {
+        var chosen = identity !== '' && c.text === identity;
+        html += whoamiCandStatic(c, i, { chosen: chosen, mine: c.id === you.id });
+      });
+      html += '</div>';
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока ' + esc(guesserName) + ' задаёт вопросы и даёт финальный ответ…</span></div>';
+      html += '<p class="hint judge-hint">Если ' + esc(guesserName) + ' угадает — <b>+3 очка</b> ему. Если ошибётся или не успеет — по <b>+1 очку</b> каждому из вас.</p>';
+      html += '</section>';
+      html += '<section class="card tip-card"><b>Как отвечать</b><p>На вопросы отгадывающего отвечай честно и только «да» или «нет» — вслух или в общем чате. Игра держится на честности: не называй ответ прямо.</p></section>';
+    }
+    html += '</div>';
+    html += whoamiPlayersAside(room, '', { guesserId: room.whoami_guesser_id });
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Кто я?»: итоги игры                                               //
+  // ------------------------------------------------------------------ //
+
+  function renderWhoamiResult(room) {
+    var you = room.you;
+    var isHost = you.is_host;
+    var winner = null;
+    (room.players || []).forEach(function (p) { if (p.id === room.whoami_winner_id) winner = p; });
+    var guesserName = room.whoami_guesser_name || playerName(room, room.whoami_guesser_id);
+    var identity = room.whoami_identity_text;
+    var guess = room.whoami_guess;
+    var guessed = room.whoami_guessed;
+    var cands = room.whoami_candidates || [];
+    var votes = room.whoami_votes || [];
+
+    var html = gameHead(room, 'Кто я? · Итоги', winner ? 'radiant' : '');
+    html += '<section class="result-hero ' + (winner ? 'facts' : 'neutral') + '">';
+    html += '<div class="result-kicker">Игра ' + esc(room.round_number) + ' · Кто я?</div>';
+    html += '<h1>' + (winner ? 'Победил ' + esc(winner.name) + '!' : 'Ничья!') + '</h1>';
+    html += '<p>' + esc(room.result_reason) + '</p>';
+    html += '</section>';
+
+    html += '<div class="result-grid">';
+    var plus = {};
+    (room.round_points || []).forEach(function (r) { plus[r.id] = r.points; });
+    var sorted = room.players.slice().sort(function (a, b) { return b.score - a.score; });
+    html += '<section class="card score-card">';
+    html += '<div class="card-head"><h2>Счёт</h2><span class="count">за все игры</span></div>';
+    html += '<ul class="score-list">';
+    sorted.forEach(function (p) {
+      var won = p.id === room.whoami_winner_id;
+      html += '<li class="score-item' + (won ? ' is-winner' : '') + '">';
+      html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
+      html += '<span class="player-name">' + esc(p.name);
+      if (p.id === you.id) html += '<span class="you-tag">Ты</span>';
+      if (p.is_host) html += '<span class="host-tag">Хост</span>';
+      if (won) html += '<span class="winner-tag">победитель</span>';
+      html += '</span>';
+      if (plus[p.id]) html += '<span class="score-plus">+' + esc(plus[p.id]) + ' за игру</span>';
+      html += '<span class="score-total">' + esc(p.score) + ' ★</span>';
+      html += '</li>';
+    });
+    html += '</ul>';
+    var enoughPlayers = room.players.length >= room.min_players;
+    html += '<div class="result-actions">';
+    if (isHost) {
+      html += '<button type="button" class="btn primary big" data-action="start"' + (enoughPlayers ? '' : ' disabled') + '>Играть ещё</button>';
+      html += '<button type="button" class="btn secondary" data-action="to-lobby">В лобби</button>';
+    } else {
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока хост запустит новую игру.</span></div>';
+    }
+    html += '</div>';
+    if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь» или «Кто я?».</p>';
+    html += '</section>';
+
+    html += '<section class="card whoami-summary-card">';
+    html += '<div class="card-head"><h2>Что было загадано</h2><span class="count">Кто я?</span></div>';
+    if (identity) {
+      html += '<div class="whoami-answer-row">';
+      html += '<div class="whoami-answer"><div class="eyebrow">Загаданный ответ</div><div class="whoami-answer-text">' + esc(identity) + '</div></div>';
+      html += '<div class="whoami-answer"><div class="eyebrow">Отвечал(а) ' + esc(guesserName) + '</div><div class="whoami-answer-text small">' + (guess ? esc(guess) : 'не успел(а) ответить') + '</div></div>';
+      html += '</div>';
+      var verdict;
+      if (guessed === true) verdict = '<span class="whoami-verdict ok">Угадал(а)! +3 очка</span>';
+      else if (room.whoami_timed_out) verdict = '<span class="whoami-verdict fail">Не успел(а) ответить — по +1 очку остальным</span>';
+      else verdict = '<span class="whoami-verdict fail">Не угадал(а) — по +1 очку остальным</span>';
+      html += '<p class="hint whoami-verdict-line">' + verdict + '</p>';
+      html += '<div class="claim-list whoami-cands">';
+      cands.forEach(function (c, i) {
+        var cv = votes.filter(function (v) { return v.candidate_id === c.id; });
+        html += whoamiCandStatic(c, i, {
+          chosen: c.text === identity, mine: c.id === you.id,
+          voters: votes.length ? cv : null
+        });
+      });
+      html += '</div>';
+      if (!votes.length) html += '<p class="hint">Голосования не было: вариант был один.</p>';
+    } else {
+      html += '<p class="hint">' + esc(room.result_reason) + '</p>';
+    }
+    html += '</section>';
+
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
   //  Отрисовка и таймер                                                 //
   // ------------------------------------------------------------------ //
 
@@ -1361,8 +1737,13 @@
       case 'facts_writing': html = renderFactsWriting(room); break;
       case 'facts_guessing': html = renderFactsGuessing(room); break;
       case 'facts_reveal': html = renderFactsReveal(room); break;
+      case 'whoami_submit': html = renderWhoamiSubmit(room); break;
+      case 'whoami_vote': html = renderWhoamiVote(room); break;
+      case 'whoami_guess': html = renderWhoamiGuess(room); break;
       case 'result':
-        html = room.mode === 'facts' ? renderFactsResult(room) : renderResult(room);
+        html = room.mode === 'facts' ? renderFactsResult(room)
+          : room.mode === 'whoami' ? renderWhoamiResult(room)
+          : renderResult(room);
         break;
       default:
         html = '<section class="card center-card"><h2>Неизвестная фаза</h2><p class="hint">Обнови страницу — возможно, сервер обновился.</p></section>';
@@ -1446,6 +1827,9 @@
           var idx = Number(t.getAttribute('data-idx'));
           if (idx === 0 || idx === 1 || idx === 2) draft.claims[idx] = t.value;
         }
+      } else if (t && t.id === 'whoami-input') {
+        var whoDraft = ensureWhoamiDraft();
+        if (whoDraft) whoDraft.text = t.value;
       }
     });
 
