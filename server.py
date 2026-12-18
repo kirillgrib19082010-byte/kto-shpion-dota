@@ -67,6 +67,8 @@ ACTION_ROUTES = {
     "/api/whoami-guess",
     "/api/croc-clue",
     "/api/croc-guess",
+    "/api/croc-draw",
+    "/api/croc-clear",
     "/api/croc-skip",
     "/api/croc-next",
     "/api/to-lobby",
@@ -289,6 +291,13 @@ class GameRequestHandler(BaseHTTPRequestHandler):
             state = store.submit_croc_clue(code, player_id, token, data.get("text"))
         elif path == "/api/croc-guess":
             state = store.guess_croc(code, player_id, token, data.get("guess"))
+        elif path == "/api/croc-draw":
+            state = store.draw_croc(
+                code, player_id, token, data.get("stroke_id"), data.get("color"),
+                data.get("width"), data.get("offset"), data.get("points"), data.get("gen"),
+            )
+        elif path == "/api/croc-clear":
+            state = store.clear_croc_draw(code, player_id, token)
         elif path == "/api/croc-skip":
             state = store.skip_croc(code, player_id, token)
         elif path == "/api/croc-next":

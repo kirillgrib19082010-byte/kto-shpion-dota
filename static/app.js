@@ -11,6 +11,10 @@
   var SESSION_KEY = 'spyDotaSession_v1';
   var NAME_KEY = 'spyDotaName_v1';
   var POLL_MS = 850;
+  var CROC_POLL_MS = 450;
+  // Палитра кисти «Dota-крокодила»; индекс 7 — ластик (белый цвет доски).
+  var CROC_COLORS = ['#1c2433', '#d93843', '#e0871a', '#2f9e5b', '#2f6fed', '#8b4fd6', '#6b7280', '#ffffff'];
+  var CROC_WIDTHS = [4, 8, 14, 22];
 
   var state = {
     info: null,
@@ -30,7 +34,20 @@
     whoamiDraft: null,
     whoamiPick: null,
     crocClueDraft: null,
-    crocGuessDraft: null
+    crocGuessDraft: null,
+    crocTextOpen: false,
+    crocPending: [],
+    crocPendingKey: '',
+    crocActive: null,
+    crocPointerId: null,
+    crocSending: false,
+    crocEpoch: 0,
+    crocClearing: false,
+    crocFlushTimer: null,
+    crocSidSeq: 0,
+    crocTool: 0,
+    crocWidth: 8,
+    crocDrawError: ''
   };
 
   // ------------------------------------------------------------------ //
@@ -149,6 +166,10 @@
     state.pollTimer = setTimeout(poll, ms);
   }
 
+  function pollDelay() {
+    return state.room && state.room.phase === 'croc_clue' ? CROC_POLL_MS : POLL_MS;
+  }
+
   function startPolling() {
     schedulePoll(500);
   }
@@ -166,7 +187,7 @@
       if (state.session !== s) return;
       setOffline(false);
       applyState(res.state);
-      schedulePoll(POLL_MS);
+      schedulePoll(pollDelay());
     }, function (err) {
       state.polling = false;
       if (state.session !== s) return;
@@ -181,21 +202,53 @@
 
   function stateKey(st) {
     return JSON.stringify(st, function (k, v) {
-      if (k === 'phase_remaining_ms' || k === 'server_now') return undefined;
+      // Рисунок синхронизируется отдельно (syncCrocBoard), без перерисовки всего экрана.
+      if (k === 'phase_remaining_ms' || k === 'server_now' ||
+          k === 'croc_draw' || k === 'croc_draw_version' || k === 'croc_draw_gen') return undefined;
       return v;
     });
+  }
+
+  // Ключ хода без учёта поколения/версии доски: по нему видно, что ответ устарел.
+  function crocTurnKey(room) {
+    if (!room) return '';
+    return room.code + ':' + room.round_number + ':' + (room.croc_turn || 0) + ':' + room.phase;
+  }
+
+  // Ответ опроса, отправленный до рисования/очистки, мог прийти позже ответа на
+  // рисование. Не откатываем доску назад в рамках одного хода: поколение и версия
+  // доски только растут.
+  function crocMergeStaleDraw(prev, st) {
+    if (!prev || !st || crocTurnKey(prev) !== crocTurnKey(st)) return st;
+    var pg = Number(prev.croc_draw_gen) || 0;
+    var ng = Number(st.croc_draw_gen) || 0;
+    var pv = Number(prev.croc_draw_version) || 0;
+    var nv = Number(st.croc_draw_version) || 0;
+    if (ng < pg || (ng === pg && nv < pv)) {
+      st.croc_draw = prev.croc_draw || [];
+      st.croc_draw_gen = pg;
+      st.croc_draw_version = pv;
+    }
+    return st;
   }
 
   function applyState(st) {
     if (!st) return;
     if (!state.session || st.code !== state.session.code) return;
+    st = crocMergeStaleDraw(state.room, st);
     state.room = st;
     state.deadline = st.phase_remaining_ms == null ? 0 : Date.now() + st.phase_remaining_ms;
+    var boardKey = crocBoardKey(st);
+    if (state.crocPendingKey !== boardKey) {
+      state.crocPendingKey = boardKey;
+      crocDropLocalDrawing();
+    }
     if (st.phase !== 'facts_writing') state.factsDraft = null;
     if (st.phase !== 'whoami_submit') state.whoamiDraft = null;
     if (st.phase !== 'croc_clue') {
       state.crocClueDraft = null;
       state.crocGuessDraft = null;
+      state.crocTextOpen = false;
     } else {
       var ck = crocDraftKey(st);
       if (state.crocClueDraft && state.crocClueDraft.key !== ck) state.crocClueDraft = null;
@@ -216,6 +269,7 @@
         try { window.scrollTo(0, 0); } catch (e) { /* старый браузер */ }
       }
     }
+    syncCrocBoard(st, false);
     tickTimer();
   }
 
@@ -385,7 +439,7 @@
   function rulesHtml() {
     var total = state.info && state.info.themes_total != null ? state.info.themes_total : 208;
     return '' +
-      '<p><b>В комнате четыре игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь. «Кто я?» — остальные придумывают и голосуют, кем является отгадывающий, а он угадывает это вопросами «да/нет». «Dota-крокодил» — ведущий объясняет слово из Dota 2 подсказками, а остальные угадывают его в ленте.</p>' +
+      '<p><b>В комнате четыре игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь. «Кто я?» — остальные придумывают и голосуют, кем является отгадывающий, а он угадывает это вопросами «да/нет». «Dota-крокодил» — ведущий рисует слово из Dota 2 на общей доске (и может подсказать текстом), а остальные угадывают его в ленте.</p>' +
       '<p><b>Кто шпион?</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам. Полного списка тем не видит никто: тема раскрывается только в конце раунда.</p>' +
       '<ol>' +
       '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
@@ -413,12 +467,12 @@
       '<p><b>Dota-крокодил.</b></p>' +
       '<ol>' +
       '<li><b>Слова.</b> В игре 5 случайных слов из колоды «Крокодила»: герои, предметы, способности, крипы и боссы, объекты на карте, руны, варды и механики, нейтральные артефакты и сценки. Ведущие сменяются по кругу: каждый по очереди объясняет своё слово, остальные угадывают.</li>' +
-      '<li><b>Подсказки (90 секунд).</b> Ведущий видит слово, его категорию и сложность, а остальные — нет. Ведущий пишет подсказки в общую ленту (до 160 символов). Называть само слово и однокоренные слова нельзя — сервер отклонит такую подсказку.</li>' +
+      '<li><b>Рисунок и подсказки (90 секунд).</b> Ведущий видит слово, его категорию и сложность, а остальные — нет. Ведущий рисует слово на общей доске: остальные видят каждый штрих вживую. Если рисовать неудобно, можно написать текстовую подсказку в ленту (до 160 символов), но называть само слово, однокоренные и принятые синонимы нельзя — сервер отклонит такую подсказку.</li>' +
       '<li><b>Догадки.</b> Остальные пишут варианты в ленту (до 60 символов) сколько угодно раз. Ответ засчитывается без учёта регистра, ё/е, апострофов и пунктуации; принимаются синонимы и частые варианты написания. Первое верное совпадение сразу закрывает ход.</li>' +
-      '<li><b>Разгадка (20 секунд).</b> Все видят слово, кто угадал, и ленту подсказок. Угадавший получает <b>+2</b>, ведущий — <b>+1</b>. Если время вышло или слово пропустили (ведущий или хост), очков никому. Хост открывает следующее слово сразу, либо через 20 секунд оно сменится само.</li>' +
+      '<li><b>Разгадка (20 секунд).</b> Все видят слово, рисунок ведущего, кто угадал, и ленту подсказок. Угадавший получает <b>+2</b>, ведущий — <b>+1</b>. Если время вышло или слово пропустили (ведущий или хост), очков никому. Хост открывает следующее слово сразу, либо через 20 секунд оно сменится само.</li>' +
       '</ol>' +
       '<p><b>Очки в «Dota-крокодиле».</b> Угадал слово — <b>+2</b> угадавшему и <b>+1</b> ведущему. После 5 слов побеждает тот, у кого больше всех очков за игру; при равенстве — ничья. Если игроков остаётся меньше 3, игра отменяется.</p>' +
-      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать. В «Кто я?» задавай вопросы от общего к частному: сначала категория, потом сторона, роль и способности. В «Dota-крокодиле» начинай с категории и назначения, а потом переходи к деталям — и следи за догадками в ленте.</p>';
+      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать. В «Кто я?» задавай вопросы от общего к частному: сначала категория, потом сторона, роль и способности. В «Dota-крокодиле» рисуй узнаваемые детали и не трать время на мелкие штрихи — следи за догадками в ленте.</p>';
   }
 
   function handleAction(action, data, formEl) {
@@ -540,6 +594,40 @@
           postAction('/api/whoami-guess', { candidate_id: data.cid });
         }
         break;
+      case 'croc-color': {
+        var colorIdx = Number(data.color);
+        var colorLim = crocBoardLimits(state.room);
+        if (colorIdx >= 0 && colorIdx < colorLim.colors) {
+          state.crocTool = colorIdx;
+          render();
+        }
+        break;
+      }
+      case 'croc-width': {
+        var brushW = Number(data.width);
+        var widthLim = crocBoardLimits(state.room);
+        if (brushW >= widthLim.minW && brushW <= widthLim.maxW) {
+          state.crocWidth = brushW;
+          render();
+        }
+        break;
+      }
+      case 'croc-clear': {
+        if (!crocCanDraw() || state.crocClearing || state.acting || !state.session) break;
+        state.crocClearing = true;
+        crocSetDrawError('');
+        postAction('/api/croc-clear', null, '', function (ok, res) {
+          state.crocClearing = false;
+          if (ok) {
+            crocDropLocalDrawing();
+            if (state.room) syncCrocBoard(state.room, true);
+            crocSetDrawError('');
+          } else if (res && res.message) {
+            crocSetDrawError(res.message);
+          }
+        });
+        break;
+      }
       case 'croc-clue': {
         var clueInput = $('croc-clue-input');
         var clueText = clueInput ? String(clueInput.value || '').trim() : '';
@@ -1808,6 +1896,368 @@
     return room.code + ':' + room.round_number + ':' + (room.croc_turn || 0) + ':' + room.phase;
   }
 
+  // ------------------------------------------------------------------ //
+  //  «Dota-крокодил»: доска для рисования                                //
+  // ------------------------------------------------------------------ //
+
+  function crocBoardKey(room) {
+    if (!room) return '';
+    return room.code + ':' + room.round_number + ':' + (room.croc_turn || 0) + ':' +
+      room.phase + ':' + (room.croc_draw_gen || 0);
+  }
+
+  function crocBoardLimits(room) {
+    var c = (room && room.croc_constraints) || {};
+    return {
+      w: Number(c.draw_w) || 1000,
+      h: Number(c.draw_h) || 640,
+      colors: Number(c.draw_colors) || CROC_COLORS.length,
+      minW: Number(c.draw_min_width) || 2,
+      maxW: Number(c.draw_max_width) || 32,
+      maxStrokes: Number(c.draw_max_strokes) || 400,
+      maxPoints: Number(c.draw_max_points) || 6000,
+      maxReq: Number(c.draw_max_points_per_request) || 600
+    };
+  }
+
+  function crocColorCss(idx) {
+    idx = Number(idx);
+    if (idx === 7) return '#ffffff'; // ластик
+    if (!(idx >= 0 && idx < CROC_COLORS.length)) idx = 0;
+    return CROC_COLORS[idx];
+  }
+
+  function crocSetDrawError(msg) {
+    state.crocDrawError = msg || '';
+    var el = $('croc-draw-err');
+    if (el) el.textContent = state.crocDrawError;
+  }
+
+  function crocTrackSidSeq(room) {
+    var max = Number(state.crocSidSeq) || 0;
+    ((room && room.croc_draw) || []).forEach(function (s) {
+      if (Number(s.id) > max) max = Number(s.id);
+    });
+    (state.crocPending || []).forEach(function (s) {
+      if (Number(s.sid) > max) max = Number(s.sid);
+    });
+    state.crocSidSeq = max;
+  }
+
+  // Сброс локальных (ещё не подтверждённых сервером) штрихов при смене слова/фазы/поколения доски.
+  function crocDropLocalDrawing() {
+    state.crocPending = [];
+    state.crocActive = null;
+    state.crocPointerId = null;
+    state.crocEpoch = (Number(state.crocEpoch) || 0) + 1; // ответы старых запросов игнорируются
+    state.crocSending = false;
+    if (state.crocFlushTimer) {
+      clearTimeout(state.crocFlushTimer);
+      state.crocFlushTimer = null;
+    }
+    crocSetDrawError('');
+  }
+
+  // Убирает неудавшийся штрих из локальных и перерисовывает доску по серверу.
+  function crocRemovePendingStroke(stroke) {
+    var idx = state.crocPending.indexOf(stroke);
+    if (idx !== -1) state.crocPending.splice(idx, 1);
+    if (state.crocActive === stroke) {
+      state.crocActive = null;
+      state.crocPointerId = null;
+    }
+    if (state.room) syncCrocBoard(state.room, true);
+  }
+
+  function crocCanDraw() {
+    var room = state.room;
+    return !!(room && room.phase === 'croc_clue' && room.you && room.you.is_croc_explainer && $('croc-board'));
+  }
+
+  function drawCrocStroke(ctx, stroke) {
+    var pts = (stroke && stroke.p) || [];
+    if (pts.length < 2) return;
+    var color = crocColorCss(stroke.c);
+    var w = Math.max(1, Number(stroke.w) || 8);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = w;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (pts.length === 2) {
+      ctx.beginPath();
+      ctx.arc(pts[0], pts[1], w / 2, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+    ctx.beginPath();
+    ctx.moveTo(pts[0], pts[1]);
+    for (var i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+    ctx.stroke();
+  }
+
+  function paintCrocBoard(room, canvas) {
+    canvas = canvas || $('croc-board');
+    if (!canvas) return;
+    var ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx) return;
+    var lim = crocBoardLimits(room);
+    if (canvas.width !== lim.w) canvas.width = lim.w;
+    if (canvas.height !== lim.h) canvas.height = lim.h;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    var pending = state.crocPending || [];
+    var pendingIds = {};
+    for (var i = 0; i < pending.length; i++) pendingIds[pending[i].sid] = true;
+    var strokes = (room && room.croc_draw) || [];
+    for (var j = 0; j < strokes.length; j++) {
+      // Локальный штрих ведущего уже нарисован целиком — серверную копию пропускаем,
+      // чтобы не было рывков, пока очередная порция точек ещё в пути.
+      if (pendingIds[strokes[j].id]) continue;
+      drawCrocStroke(ctx, strokes[j]);
+    }
+    for (var k = 0; k < pending.length; k++) drawCrocStroke(ctx, pending[k]);
+    var wrap = canvas.parentNode;
+    if (wrap && wrap.classList) wrap.classList.toggle('has-ink', strokes.length > 0 || pending.length > 0);
+  }
+
+  function syncCrocBoard(room, force) {
+    if (!room) return;
+    var canvas = $('croc-board');
+    if (!canvas) return;
+    var key = crocBoardKey(room);
+    var ver = room.croc_draw_version == null ? 0 : room.croc_draw_version;
+    if (!force && canvas._crocKey === key && canvas._crocVer === ver) return;
+    canvas._crocKey = key;
+    canvas._crocVer = ver;
+    crocTrackSidSeq(room);
+    paintCrocBoard(room, canvas);
+  }
+
+  function crocEventPoint(ev, canvas, room) {
+    var rect = canvas.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return null;
+    var lim = crocBoardLimits(room);
+    var x = Math.round((ev.clientX - rect.left) / rect.width * lim.w);
+    var y = Math.round((ev.clientY - rect.top) / rect.height * lim.h);
+    return [Math.max(0, Math.min(lim.w, x)), Math.max(0, Math.min(lim.h, y))];
+  }
+
+  function crocFlushSoon(ms) {
+    if (state.crocFlushTimer) return;
+    state.crocFlushTimer = setTimeout(function () {
+      state.crocFlushTimer = null;
+      crocFlush();
+    }, ms == null ? 140 : ms);
+  }
+
+  function crocFindSendable() {
+    for (var i = 0; i < state.crocPending.length; i++) {
+      var s = state.crocPending[i];
+      if (!s.sending && !s.failed && s.sent < s.p.length / 2) return s;
+    }
+    return null;
+  }
+
+  function crocFlush() {
+    if (state.crocSending) return;
+    var s = state.session;
+    var room = state.room;
+    if (!s || !room) return;
+    var stroke = crocFindSendable();
+    if (!stroke) return;
+    if (!crocCanDraw()) {
+      crocDropLocalDrawing();
+      return;
+    }
+    var lim = crocBoardLimits(room);
+    var totalPairs = stroke.p.length / 2;
+    var take = Math.min(lim.maxReq, totalPairs - stroke.sent);
+    if (take <= 0) return;
+    var offset = stroke.sent;
+    var chunk = stroke.p.slice(offset * 2, (offset + take) * 2);
+    var reqKey = crocBoardKey(room);
+    var epoch = state.crocEpoch;
+    stroke.sending = true;
+    state.crocSending = true;
+    stroke.sent = offset + take;
+    api('POST', '/api/croc-draw', {
+      code: s.code, player_id: s.player_id, token: s.token, gen: stroke.gen,
+      stroke_id: stroke.sid, color: stroke.c, width: stroke.w, offset: offset, points: chunk
+    }).then(function (res) {
+      if (epoch !== state.crocEpoch) return; // доска уже сменилась/очищена — запрос устарел
+      state.crocSending = false;
+      stroke.sending = false;
+      if (state.session !== s) return;
+      setOffline(false);
+      if (state.crocPendingKey !== reqKey || state.crocPending.indexOf(stroke) === -1) {
+        // Ответ отменённого/старого хода: не откатываем состояние назад.
+        if (res && res.state && crocBoardKey(res.state) === state.crocPendingKey) applyState(res.state);
+        schedulePoll(150);
+        crocFlush();
+        return;
+      }
+      stroke.acked = offset + take;
+      if (stroke.done && stroke.acked >= stroke.p.length / 2) {
+        var idx = state.crocPending.indexOf(stroke);
+        if (idx !== -1) state.crocPending.splice(idx, 1);
+      }
+      if (res && res.state) applyState(res.state);
+      else if (state.room) syncCrocBoard(state.room, true);
+      crocFlush();
+    }, function (err) {
+      if (epoch !== state.crocEpoch) {
+        if (err && err.network && state.session === s) setOffline(true);
+        return; // ответ на запрос старого поколения доски
+      }
+      state.crocSending = false;
+      stroke.sending = false;
+      if (state.session !== s) return;
+      if (state.crocPendingKey !== reqKey || state.crocPending.indexOf(stroke) === -1) {
+        if (err && err.network) setOffline(true);
+        crocFlush();
+        return;
+      }
+      stroke.sent = offset; // повторная отправка того же куска безопасна (offset)
+      if (err && err.network) {
+        setOffline(true);
+        crocSetDrawError('Нет связи — рисунок отправится, когда связь вернётся.');
+        crocFlushSoon(900);
+        return;
+      }
+      // Сервер отклонил порцию (лимит, конфликт, устаревшее поколение, права):
+      // убираем неподтверждённый локальный штрих, чтобы не показывать его только себе.
+      crocRemovePendingStroke(stroke);
+      crocSetDrawError((err && err.message) || 'Не удалось сохранить рисунок.');
+      var code = err && err.code;
+      if (code !== 'draw_full') schedulePoll(300);
+    });
+  }
+
+  function crocOnPointerDown(ev) {
+    if (!crocCanDraw() || state.crocClearing) return;
+    var canvas = $('croc-board');
+    if (!canvas || ev.target !== canvas) return;
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (state.crocActive) return;
+    var room = state.room;
+    var pt = crocEventPoint(ev, canvas, room);
+    if (!pt) return;
+    ev.preventDefault();
+    var lim = crocBoardLimits(room);
+    var tool = Number(state.crocTool);
+    if (!(tool >= 0 && tool < lim.colors)) tool = 0;
+    var width = Math.max(lim.minW, Math.min(lim.maxW, Number(state.crocWidth) || 8));
+    var stroke = {
+      sid: ++state.crocSidSeq, gen: Number(room.croc_draw_gen) || 0,
+      c: tool, w: width, p: [pt[0], pt[1]], sent: 0, acked: 0, sending: false, done: false
+    };
+    state.crocPending.push(stroke);
+    state.crocActive = stroke;
+    state.crocPointerId = ev.pointerId;
+    if (!state.crocPendingKey) state.crocPendingKey = crocBoardKey(room);
+    crocSetDrawError('');
+    var ctx = canvas.getContext && canvas.getContext('2d');
+    if (ctx) drawCrocStroke(ctx, stroke);
+    var wrap = canvas.parentNode;
+    if (wrap && wrap.classList) wrap.classList.add('has-ink');
+    crocFlushSoon(80);
+  }
+
+  function crocOnPointerMove(ev) {
+    var stroke = state.crocActive;
+    if (!stroke || ev.pointerId !== state.crocPointerId) return;
+    if (ev.pointerType === 'mouse' && ev.buttons != null && (ev.buttons & 1) === 0) {
+      crocFinishStroke(ev);
+      return;
+    }
+    var canvas = $('croc-board');
+    if (!canvas) return;
+    var pt = crocEventPoint(ev, canvas, state.room);
+    if (!pt) return;
+    ev.preventDefault();
+    var last = stroke.p.length - 2;
+    var lx = stroke.p[last];
+    var ly = stroke.p[last + 1];
+    var dx = pt[0] - lx;
+    var dy = pt[1] - ly;
+    if (dx * dx + dy * dy < 4) return;
+    stroke.p.push(pt[0], pt[1]);
+    var ctx = canvas.getContext && canvas.getContext('2d');
+    if (ctx) {
+      ctx.strokeStyle = crocColorCss(stroke.c);
+      ctx.lineWidth = stroke.w;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      ctx.lineTo(pt[0], pt[1]);
+      ctx.stroke();
+    }
+    if (stroke.p.length / 2 - stroke.sent >= 90) crocFlush();
+    else crocFlushSoon(140);
+  }
+
+  function crocFinishStroke(ev) {
+    if (!state.crocActive) return;
+    if (ev && ev.pointerId != null && ev.pointerId !== state.crocPointerId) return;
+    var stroke = state.crocActive;
+    stroke.done = true;
+    state.crocActive = null;
+    state.crocPointerId = null;
+    if (state.crocFlushTimer) {
+      clearTimeout(state.crocFlushTimer);
+      state.crocFlushTimer = null;
+    }
+    crocFlush();
+  }
+
+  function crocBoardHtml(room, opts) {
+    opts = opts || {};
+    var editable = !!opts.editable;
+    var hasInk = ((room.croc_draw || []).length > 0) || (editable && state.crocPending.length > 0);
+    var html = '';
+    if (editable) html += crocToolsHtml(room);
+    html += '<div class="croc-board-wrap' + (editable ? ' is-editable' : ' is-readonly') + (hasInk ? ' has-ink' : '') + '">';
+    html += '<canvas id="croc-board" class="croc-board" width="' + esc(crocBoardLimits(room).w) + '" height="' + esc(crocBoardLimits(room).h) + '" aria-label="Доска для рисования"' + (editable ? '' : ' aria-readonly="true"') + '>Твой браузер не поддерживает рисование на доске.</canvas>';
+    var emptyText = editable ? 'Нарисуй здесь слово — остальные увидят рисунок вживую.' : (opts.emptyText || 'Ведущий ещё не начал рисовать.');
+    html += '<div class="croc-board-empty" aria-hidden="true"><span>' + esc(emptyText) + '</span></div>';
+    html += '</div>';
+    if (editable) {
+      html += '<p class="hint error croc-draw-error" id="croc-draw-err">' + esc(state.crocDrawError || '') + '</p>';
+      html += '<p class="hint croc-draw-hint">Рисуй мышью или пальцем: остальные видят доску вживую. Ластик стирает белым, «Очистить» убирает весь рисунок.</p>';
+    }
+    return html;
+  }
+
+  function crocToolsHtml(room) {
+    var lim = crocBoardLimits(room);
+    var names = ['Чёрный', 'Красный', 'Оранжевый', 'Зелёный', 'Синий', 'Фиолетовый', 'Серый', 'Ластик'];
+    var html = '<div class="croc-tools" role="toolbar" aria-label="Кисти и ластик">';
+    html += '<div class="croc-tool-group"><span class="croc-tool-label">Цвет</span><div class="croc-swatches">';
+    for (var i = 0; i < lim.colors && i < CROC_COLORS.length; i++) {
+      var active = Number(state.crocTool) === i;
+      if (i === 7) {
+        html += '<button type="button" class="croc-tool-btn croc-eraser-btn' + (active ? ' is-active' : '') + '" data-action="croc-color" data-color="7" aria-pressed="' + (active ? 'true' : 'false') + '" title="Ластик">Ластик</button>';
+      } else {
+        html += '<button type="button" class="croc-swatch' + (active ? ' is-active' : '') + '" data-action="croc-color" data-color="' + i + '" style="--swatch:' + esc(CROC_COLORS[i]) + '" aria-label="' + esc(names[i] || ('Цвет ' + (i + 1))) + '" aria-pressed="' + (active ? 'true' : 'false') + '" title="' + esc(names[i] || ('Цвет ' + (i + 1))) + '"></button>';
+      }
+    }
+    html += '</div></div>';
+    html += '<div class="croc-tool-group"><span class="croc-tool-label">Кисть</span><div class="croc-widths">';
+    CROC_WIDTHS.forEach(function (w) {
+      if (w < lim.minW || w > lim.maxW) return;
+      var on = Number(state.crocWidth) === w;
+      var dot = Math.max(5, Math.round(w * 0.55));
+      html += '<button type="button" class="croc-width-btn' + (on ? ' is-active' : '') + '" data-action="croc-width" data-width="' + w + '" aria-label="Толщина ' + w + '" aria-pressed="' + (on ? 'true' : 'false') + '" title="Толщина ' + w + '"><span style="width:' + dot + 'px;height:' + dot + 'px"></span></button>';
+    });
+    html += '</div></div>';
+    html += '<button type="button" class="btn ghost small croc-clear-btn" data-action="croc-clear">Очистить</button>';
+    html += '</div>';
+    return html;
+  }
+
   function crocWordCardHtml(word, opts) {
     opts = opts || {};
     if (!word) return '';
@@ -1861,28 +2311,41 @@
     html += '<div class="game-grid"><div class="game-main">';
     html += '<section class="card croc-card">';
     html += '<div class="vote-head"><div><div class="eyebrow">Dota-крокодил · Слово ' + esc(turn) + ' из ' + esc(total) + '</div>';
-    html += '<h2>' + (isExplainer ? 'Ты объясняешь слово' : esc(explainerName) + ' объясняет слово') + '</h2>';
+    html += '<h2>' + (isExplainer ? 'Ты рисуешь слово' : esc(explainerName) + ' рисует слово') + '</h2>';
     html += '<p class="hint">' + (isExplainer
-      ? 'Пиши подсказки в ленту: начни с категории и назначения, потом переходи к деталям. Само слово и однокоренные называть нельзя — сервер отклонит такую подсказку.'
-      : 'Читай подсказки ведущего и пиши варианты в ленту. Ошибаться можно сколько угодно раз — первое верное совпадение сразу закроет ход.') + '</p></div>';
-    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на подсказки и догадки</div></div></div>';
+      ? 'Нарисуй загаданное слово на доске — остальные видят рисунок вживую и пишут догадки в ленту. Само слово и однокоренные на доске не пиши. Если рисовать неудобно, ниже можно подсказать текстом.'
+      : 'Смотри на доску ведущего и пиши догадки в ленту. Ошибаться можно сколько угодно раз — первое верное совпадение сразу закроет ход.') + '</p></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на рисунок и догадки</div></div></div>';
 
     if (isExplainer) {
       html += crocWordCardHtml(you.croc_word, { clue: true });
     }
 
+    html += '<div class="croc-board-block"><div class="field-label">' + (isExplainer ? 'Доска · рисуй слово' : 'Доска ведущего') + '</div>';
+    html += crocBoardHtml(room, {
+      editable: isExplainer,
+      emptyText: 'Ведущий ещё не начал рисовать — подсказки могут появиться в ленте.'
+    });
+    html += '</div>';
+
     html += '<div class="croc-feed-wrap"><div class="field-label">Лента хода</div>';
-    html += crocFeedHtml(room, isExplainer ? 'Напиши первую подсказку — она появится здесь.' : 'Ждём первую подсказку ведущего.');
+    html += crocFeedHtml(room, isExplainer
+      ? 'Рисунок увидят все. Текстовые подсказки и догадки появятся здесь.'
+      : (room.croc_draw && room.croc_draw.length
+        ? 'Рисунок уже на доске — пиши первую догадку.'
+        : 'Ждём, пока ведущий начнёт рисовать или подскажет текстом.'));
     html += '</div>';
 
     if (isExplainer) {
       var clueDraft = state.crocClueDraft && state.crocClueDraft.key === dk ? state.crocClueDraft.text : '';
+      html += '<details class="croc-text-fallback"' + (state.crocTextOpen ? ' open' : '') + '>';
+      html += '<summary class="croc-text-toggle">Подсказать текстом (если рисовать неудобно)</summary>';
       html += '<form class="croc-form" data-action="croc-clue" novalidate autocomplete="off">';
-      html += '<label class="field-label" for="croc-clue-input">Новая подсказка</label>';
+      html += '<label class="field-label" for="croc-clue-input">Новая текстовая подсказка</label>';
       html += '<div class="croc-form-row"><input class="input" id="croc-clue-input" maxlength="' + esc(clueMax) + '" placeholder="Например: предмет, который снимает дебаффы…" value="' + esc(clueDraft) + '" autocapitalize="sentences"><button type="submit" class="btn primary">Подсказать</button></div>';
       html += '<p class="hint error" id="croc-err"></p>';
       html += '<p class="hint">До ' + esc(clueMax) + ' символов. Подсказку и догадки видят все игроки комнаты.</p>';
-      html += '</form>';
+      html += '</form></details>';
     } else {
       var guessDraft = state.crocGuessDraft && state.crocGuessDraft.key === dk ? state.crocGuessDraft.text : '';
       html += '<form class="croc-form" data-action="croc-guess" novalidate autocomplete="off">';
@@ -1899,13 +2362,13 @@
     html += '</section>';
 
     if (isExplainer) {
-      html += '<section class="card tip-card"><b>Как объяснять</b><p>Описывай свойства и применение: для героя — роль и способности, для предмета — что даёт и кому нужен, для сценки — ситуацию на карте. Не называй слово целиком, его части и однокоренные.</p></section>';
+      html += '<section class="card tip-card"><b>Как рисовать</b><p>Рисуй предметы, способности и сценки так, чтобы свои поняли: для героя — силуэт и узнаваемые детали, для предмета — что он делает, для сценки — ситуацию на карте. Не пиши само слово и однокоренные — за это отвечает ведущий, а догадки пишут остальные.</p></section>';
     } else {
-      html += '<section class="card tip-card"><b>Как угадывать</b><p>Пиши версии сразу, даже если не уверен: неверные догадки не штрафуются. Если подсказка указывает на конкретный предмет или героя — пробуй и сленговое название, и полное имя.</p></section>';
+      html += '<section class="card tip-card"><b>Как угадывать</b><p>Смотри на рисунок и пиши версии сразу, даже если не уверен: неверные догадки не штрафуются. Если ведущий нарисовал конкретный предмет или героя — пробуй и сленговое название, и полное имя.</p></section>';
     }
 
     html += '</div>';
-    html += crocPlayersAside(room, '<span class="asker-mark">объясняет</span> ведущий этого слова');
+    html += crocPlayersAside(room, '<span class="asker-mark">рисует</span> ведущий этого слова');
     html += '</div>';
     return html;
   }
@@ -1938,6 +2401,12 @@
     html += '<div class="reveal-row"><div class="reveal-label">Угадал(а)</div><div class="reveal-value">' + (guessedBy ? esc(guessedName) : '—') + '</div></div>';
     html += '</div></div>';
 
+    if (room.croc_draw && room.croc_draw.length) {
+      html += '<div class="croc-board-block croc-reveal-board"><div class="field-label">Рисунок ведущего</div>';
+      html += crocBoardHtml(room, { editable: false, emptyText: '' });
+      html += '</div>';
+    }
+
     html += '<div class="croc-feed-wrap"><div class="field-label">Лента хода</div>';
     html += crocFeedHtml(room, 'В этом ходу не было ни подсказок, ни догадок.');
     html += '</div>';
@@ -1951,7 +2420,7 @@
     }
 
     html += '</div>';
-    html += crocPlayersAside(room, '<span class="asker-mark">объясняет</span> ведущий этого слова');
+    html += crocPlayersAside(room, '<span class="asker-mark">объяснял(а)</span> ведущий этого слова');
     html += '</div>';
     return html;
   }
@@ -2092,6 +2561,7 @@
         }
       }
     }
+    syncCrocBoard(room, true);
     tickTimer();
   }
 
@@ -2124,6 +2594,10 @@
 
   function bindEvents() {
     appEl.addEventListener('click', function (ev) {
+      var toggle = ev.target && ev.target.closest ? ev.target.closest('summary.croc-text-toggle') : null;
+      if (toggle && appEl.contains(toggle)) {
+        state.crocTextOpen = !state.crocTextOpen;
+      }
       var el = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
       if (!el || !appEl.contains(el)) return;
       if (el.disabled) return;
@@ -2131,6 +2605,12 @@
       ev.preventDefault();
       handleAction(el.getAttribute('data-action'), el.dataset);
     });
+
+    appEl.addEventListener('pointerdown', crocOnPointerDown);
+    window.addEventListener('pointermove', crocOnPointerMove, { passive: false });
+    window.addEventListener('pointerup', crocFinishStroke);
+    window.addEventListener('pointercancel', crocFinishStroke);
+    window.addEventListener('blur', function () { crocFinishStroke(null); });
 
     appEl.addEventListener('submit', function (ev) {
       var form = ev.target;

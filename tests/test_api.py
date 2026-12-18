@@ -198,11 +198,14 @@ class StaticAndHeadersTests(ApiTestBase):
             'data-action="whoami-submit"', "renderWhoamiSubmit", "renderWhoamiVote",
             "renderWhoamiGuess", "renderWhoamiResult", "'whoami-vote'",
             'data-action="whoami-guess"', "whoami-confirm", "Кто я?",
-            "/api/croc-clue", "/api/croc-guess", "/api/croc-skip", "/api/croc-next",
+            "/api/croc-clue", "/api/croc-guess", "/api/croc-draw", "/api/croc-clear",
+            "/api/croc-skip", "/api/croc-next",
             'data-action="croc-clue"', 'data-action="croc-guess"',
-            'data-action="croc-skip"', 'data-action="croc-next"',
+            'data-action="croc-color"', 'data-action="croc-width"',
+            'data-action="croc-clear"', 'data-action="croc-skip"', 'data-action="croc-next"',
             "renderCrocClue", "renderCrocReveal", "renderCrocResult",
-            "Dota-крокодил", "croc-feed", "croc-word-card",
+            "Dota-крокодил", "croc-feed", "croc-word-card", "croc-board",
+            "syncCrocBoard", "paintCrocBoard", "crocPending",
         ):
             self.assertIn(marker, js, marker)
         self.assertIsNone(re.search(r"info\.themes(?!_)", js))
@@ -1259,6 +1262,11 @@ class CrocApiTests(ApiTestBase):
         checks = [
             ("/api/croc-clue", {"text": "Подсказка"}),
             ("/api/croc-guess", {"guess": "Пудж"}),
+            ("/api/croc-draw", {
+                "stroke_id": 1, "color": 0, "width": 8, "offset": 0,
+                "points": [10, 10, 20, 20], "gen": 1,
+            }),
+            ("/api/croc-clear", {}),
             ("/api/croc-skip", {}),
             ("/api/croc-next", {}),
         ]
@@ -1294,6 +1302,11 @@ class CrocApiTests(ApiTestBase):
         for path, extra in (
             ("/api/croc-clue", {"text": "Подсказка"}),
             ("/api/croc-guess", {"guess": "Пудж"}),
+            ("/api/croc-draw", {
+                "stroke_id": 1, "color": 0, "width": 8, "offset": 0,
+                "points": [10, 10], "gen": 1,
+            }),
+            ("/api/croc-clear", {}),
             ("/api/croc-skip", {}),
             ("/api/croc-next", {}),
         ):
@@ -1314,6 +1327,10 @@ class CrocApiTests(ApiTestBase):
             "words_per_game": 5, "clue_seconds": 90, "reveal_seconds": 20,
             "clue_max_len": 160, "guess_max_len": 60, "points_guesser": 2,
             "points_explainer": 1,
+            "draw_w": 1000, "draw_h": 640, "draw_colors": 8,
+            "draw_min_width": 2, "draw_max_width": 32,
+            "draw_max_strokes": 400, "draw_max_points": 6000,
+            "draw_max_points_per_request": 600,
         })
         explainer_id = st["croc_explainer_id"]
         self.assertIn(explainer_id, by_id)
@@ -1462,6 +1479,11 @@ class CrocApiTests(ApiTestBase):
         for path, extra in (
             ("/api/croc-clue", {"text": "ещё"}),
             ("/api/croc-guess", {"guess": "неверно"}),
+            ("/api/croc-draw", {
+                "stroke_id": 1, "color": 0, "width": 8, "offset": 0,
+                "points": [10, 10], "gen": 1,
+            }),
+            ("/api/croc-clear", {}),
             ("/api/croc-skip", {}),
         ):
             status, data = self.post(path, explainer, **extra)
@@ -1551,6 +1573,11 @@ class CrocApiTests(ApiTestBase):
         for path, extra in (
             ("/api/croc-clue", {"text": "ещё"}),
             ("/api/croc-guess", {"guess": "Пудж"}),
+            ("/api/croc-draw", {
+                "stroke_id": 1, "color": 0, "width": 8, "offset": 0,
+                "points": [10, 10], "gen": 1,
+            }),
+            ("/api/croc-clear", {}),
             ("/api/croc-skip", {}),
             ("/api/croc-next", {}),
         ):
@@ -1576,6 +1603,143 @@ class CrocApiTests(ApiTestBase):
         self.assertEqual(st["croc_summary"], [])
         self.assertIsNone(st["croc_winner_id"])
         self.assertEqual({p["id"]: p["score"] for p in st["players"]}, expected_scores)
+
+    def test_croc_draw_over_http(self) -> None:
+        code, players = self._room(4)
+        host = players[0]
+        by_id = {p["player_id"]: p for p in players}
+        status, data = self.post("/api/mode", host, mode="croc")
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        explainer = by_id[st["croc_explainer_id"]]
+        guesser = next(p for p in players if p["player_id"] != explainer["player_id"])
+        gen = st["croc_draw_gen"]
+        self.assertEqual(st["croc_draw"], [])
+        ver0 = st["croc_draw_version"]
+
+        draw_body = {
+            "stroke_id": 1, "color": 2, "width": 8, "offset": 0,
+            "points": [100, 100, 200, 150], "gen": gen,
+        }
+
+        # рисовать и очищать может только ведущий
+        status, data = self.post("/api/croc-draw", guesser, **draw_body)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/croc-clear", guesser)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        # чужой токен — сессия не распознана
+        bad_auth = {
+            "code": code, "player_id": explainer["player_id"], "token": "bad-token",
+            "stroke_id": 1, "color": 2, "width": 8, "offset": 0,
+            "points": [100, 100], "gen": gen,
+        }
+        status, data = self.json_call("POST", "/api/croc-draw", bad_auth)
+        self.assertEqual((status, data.get("code")), (403, "session_lost"))
+
+        # валидация параметров штриха
+        for extra in (
+            {"stroke_id": 0}, {"stroke_id": 1.5}, {"color": 8}, {"color": True},
+            {"width": 1}, {"width": 33}, {"offset": -1}, {"gen": -1},
+            {"points": []}, {"points": [1, 2, 3]}, {"points": [1001, 0]},
+            {"points": [0, 641]}, {"points": [1.5, 2]}, {"points": "x"},
+            {"points": None}, {"points": [0, 0] * 601},
+        ):
+            body = dict(draw_body)
+            body.update(extra)
+            status, data = self.post("/api/croc-draw", explainer, **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), repr(extra))
+        # неверное поколение доски — конфликт, даже если всё остальное верно
+        body = dict(draw_body)
+        body["gen"] = gen + 1
+        status, data = self.post("/api/croc-draw", explainer, **body)
+        self.assertEqual((status, data.get("code")), (409, "draw_conflict"))
+        self.assertEqual(self.store._rooms[code].croc_draw, [])
+
+        # первый штрих
+        status, data = self.post("/api/croc-draw", explainer, **draw_body)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["croc_draw"], [{"id": 1, "c": 2, "w": 8, "p": [100, 100, 200, 150]}])
+        ver = st["croc_draw_version"]
+        self.assertEqual(ver, ver0 + 1)
+
+        # продолжение того же штриха
+        status, data = self.post(
+            "/api/croc-draw", explainer, stroke_id=1, color=2, width=8,
+            offset=2, points=[300, 200, 400, 250], gen=gen,
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(
+            data["state"]["croc_draw"][0]["p"],
+            [100, 100, 200, 150, 300, 200, 400, 250],
+        )
+        self.assertEqual(data["state"]["croc_draw_version"], ver + 1)
+
+        # повтор уже принятого куска безопасен и не двигает версию
+        status, data = self.post(
+            "/api/croc-draw", explainer, stroke_id=1, color=2, width=8,
+            offset=0, points=[100, 100, 200, 150], gen=gen,
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["croc_draw_version"], ver + 1)
+
+        # угадывающий видит рисунок, но не слово
+        status, gdata = self.get_state(guesser, code)
+        self.assertEqual(status, 200)
+        gst = gdata["state"]
+        self.assertEqual(gst["croc_draw"], data["state"]["croc_draw"])
+        self.assertEqual(gst["croc_draw_version"], ver + 1)
+        self.assertEqual(gst["croc_draw_gen"], gen)
+        self.assertIsNone(gst["you"]["croc_word"])
+        self.assertIsNone(gst["croc_word"])
+
+        # очистка: доска пуста, поколение выросло, старые запросы отклоняются
+        status, data = self.post("/api/croc-clear", explainer)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["croc_draw"], [])
+        self.assertEqual(st["croc_draw_gen"], gen + 1)
+        self.assertEqual(st["croc_draw_version"], ver + 2)
+        body = dict(draw_body)
+        body["gen"] = gen
+        status, data = self.post("/api/croc-draw", explainer, **body)
+        self.assertEqual((status, data.get("code")), (409, "draw_conflict"))
+
+        # новый штрих после очистки и разгадка: рисунок остаётся у всех
+        status, data = self.post(
+            "/api/croc-draw", explainer, stroke_id=7, color=7, width=22,
+            offset=0, points=[640, 320], gen=gen + 1,
+        )
+        self.assertEqual(status, 200, data)
+        drawn = [{"id": 7, "c": 7, "w": 22, "p": [640, 320]}]
+        self.assertEqual(data["state"]["croc_draw"], drawn)
+
+        status, edata = self.get_state(explainer, code)
+        word = edata["state"]["you"]["croc_word"]
+        alias = str(CROCODILE_BY_ID[word["id"]]["accepted"][0])
+        status, data = self.post("/api/croc-guess", guesser, guess=alias)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertEqual(st["croc_draw"], drawn)
+        self.assertEqual(st["croc_draw_gen"], gen + 1)
+        status, rdata = self.get_state(guesser, code)
+        self.assertEqual(rdata["state"]["croc_draw"], drawn)
+
+        # в разгадке рисовать и очищать уже нельзя
+        for path, extra in (
+            ("/api/croc-draw", {
+                "stroke_id": 8, "color": 0, "width": 8, "offset": 0,
+                "points": [10, 10], "gen": gen + 1,
+            }),
+            ("/api/croc-clear", {}),
+        ):
+            status, data = self.post(path, explainer, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
 
     def test_croc_leave_explainer_over_http(self) -> None:
         code, players = self._room(4)

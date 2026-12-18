@@ -20,6 +20,14 @@ from collections import Counter  # noqa: E402
 from game import (  # noqa: E402
     CROC_CLUE_MAX_LEN,
     CROC_CLUE_SECONDS,
+    CROC_DRAW_COLORS,
+    CROC_DRAW_H,
+    CROC_DRAW_MAX_POINTS,
+    CROC_DRAW_MAX_POINTS_PER_REQUEST,
+    CROC_DRAW_MAX_STROKES,
+    CROC_DRAW_MAX_WIDTH,
+    CROC_DRAW_MIN_WIDTH,
+    CROC_DRAW_W,
     CROC_GUESS_MAX_LEN,
     CROC_PHASES,
     CROC_POINTS_EXPLAINER,
@@ -3122,6 +3130,14 @@ class CrocModeTests(unittest.TestCase):
             "guess_max_len": CROC_GUESS_MAX_LEN,
             "points_guesser": CROC_POINTS_GUESSER,
             "points_explainer": CROC_POINTS_EXPLAINER,
+            "draw_w": CROC_DRAW_W,
+            "draw_h": CROC_DRAW_H,
+            "draw_colors": CROC_DRAW_COLORS,
+            "draw_min_width": CROC_DRAW_MIN_WIDTH,
+            "draw_max_width": CROC_DRAW_MAX_WIDTH,
+            "draw_max_strokes": CROC_DRAW_MAX_STROKES,
+            "draw_max_points": CROC_DRAW_MAX_POINTS,
+            "draw_max_points_per_request": CROC_DRAW_MAX_POINTS_PER_REQUEST,
         })
         self.assertEqual(CROC_PHASES, ("croc_clue", "croc_reveal"))
         self.assertEqual((CROC_WORDS_PER_GAME, CROC_CLUE_SECONDS, CROC_REVEAL_SECONDS), (5, 90, 20))
@@ -3846,6 +3862,252 @@ class CrocModeTests(unittest.TestCase):
                     store.join_room(code, "Late")
                 self.assertEqual(ctx.exception.code, "conflict")
                 self.assertEqual(len(store._rooms[code].players), 3)
+
+    # ------------------------------------------------------------------ #
+    #  Доска для рисования                                                 #
+    # ------------------------------------------------------------------ #
+
+    def test_croc_draw_strokes_chunks_privacy_reveal_and_reset(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(4, theme_index=0)
+        p0, p1, p2, p3 = players
+        expl = p0
+        self.assertEqual(st["croc_explainer_id"], expl["id"])
+        self.assertEqual(st["croc_draw"], [])
+        # версия растёт при каждом изменении доски (в т.ч. при старте слова)
+        ver0 = st["croc_draw_version"]
+        self.assertGreaterEqual(ver0, 1)
+        gen = st["croc_draw_gen"]
+        self.assertEqual(gen, 1)
+        word = croc_secret_word(store, code, players, st)
+
+        # первый штрих: 2 точки
+        st = store.draw_croc(code, expl["id"], expl["token"], 1, 1, 8, 0, [100, 100, 200, 150], gen)
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_draw"], [{"id": 1, "c": 1, "w": 8, "p": [100, 100, 200, 150]}])
+        self.assertEqual(st["croc_draw_version"], ver0 + 1)
+        self.assertEqual(st["croc_draw_gen"], gen)
+        self.assertEqual(st["croc_feed"], [])
+        self.assertEqual(store_scores(store, code), {})
+
+        # продолжение того же штриха (offset = 2 пары уже на доске)
+        st = store.draw_croc(
+            code, expl["id"], expl["token"], 1, 1, 8, 2, [300, 200, 400, 250, 500, 300], gen,
+        )
+        self.assertEqual(st["croc_draw"], [{
+            "id": 1, "c": 1, "w": 8,
+            "p": [100, 100, 200, 150, 300, 200, 400, 250, 500, 300],
+        }])
+        self.assertEqual(st["croc_draw_version"], ver0 + 2)
+
+        # повторная отправка уже принятого куска безопасна (например, после обрыва сети)
+        st = store.draw_croc(code, expl["id"], expl["token"], 1, 1, 8, 2, [300, 200, 400, 250], gen)
+        self.assertEqual(st["croc_draw_version"], ver0 + 2)
+        self.assertEqual(len(st["croc_draw"][0]["p"]), 10)
+
+        # перекрывающийся кусок со сдвигом — конфликт
+        with self.assertRaises(GameError) as ctx:
+            store.draw_croc(code, expl["id"], expl["token"], 1, 1, 8, 4, [333, 333, 444, 444], gen)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("draw_conflict", 409))
+
+        # второй штрих: одна точка (точка-клик) и ластик
+        st = store.draw_croc(code, expl["id"], expl["token"], 2, 7, 22, 0, [640, 320], gen)
+        self.assertEqual(st["croc_draw_version"], ver0 + 3)
+        self.assertEqual(st["croc_draw"][1], {"id": 2, "c": 7, "w": 22, "p": [640, 320]})
+
+        # все (включая угадывающих) видят доску, но не слово
+        gst = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(gst["croc_draw"], st["croc_draw"])
+        self.assertEqual(gst["croc_draw_version"], st["croc_draw_version"])
+        self.assertEqual(gst["croc_draw_gen"], gen)
+        self.assertIsNone(gst["you"]["croc_word"])
+        self.assertIsNone(gst["croc_word"])
+        ru, en = word["name"].rsplit(" (", 1)
+        blob = json.dumps(gst, ensure_ascii=False)
+        for needle in (word["id"], ru, en[:-1], "accepted", "aliases"):
+            self.assertNotIn(needle, blob, needle)
+        self.assertEqual(store.get_state(code, expl["id"], expl["token"])["you"]["croc_word"], word)
+
+        # разгадка сохраняет рисунок для всех
+        st = store.guess_croc(code, p1["id"], p1["token"], croc_correct_variant(word))
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertEqual(st["croc_draw"], gst["croc_draw"])
+        self.assertEqual(st["croc_draw_version"], ver0 + 3)
+        self.assertEqual(st["croc_draw_gen"], gen)
+        ost = store.get_state(code, p2["id"], p2["token"])
+        self.assertEqual(ost["croc_draw"], gst["croc_draw"])
+        # в разгадке рисовать и очищать уже нельзя (даже ведущему и хосту)
+        for pid, token in ((expl["id"], expl["token"]), (p0["id"], p0["token"])):
+            with self.assertRaises(GameError) as ctx:
+                store.draw_croc(code, pid, token, 3, 0, 8, 0, [1, 1], gen)
+            self.assertEqual(ctx.exception.code, "conflict")
+            with self.assertRaises(GameError) as ctx:
+                store.clear_croc_draw(code, pid, token)
+            self.assertEqual(ctx.exception.code, "conflict")
+
+        # следующее слово: доска пустая, версия и поколение выросли, новый ведущий
+        st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_turn"], 2)
+        self.assertEqual(st["croc_explainer_id"], p1["id"])
+        self.assertEqual(st["croc_draw"], [])
+        self.assertEqual(st["croc_draw_version"], ver0 + 4)
+        self.assertEqual(st["croc_draw_gen"], gen + 1)
+        # старый запрос с прежним поколением отклоняется, даже если его шлёт новый ведущий
+        with self.assertRaises(GameError) as ctx:
+            store.draw_croc(code, p1["id"], p1["token"], 1, 0, 8, 0, [10, 10], gen)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("draw_conflict", 409))
+        # а хост, который больше не ведущий, рисовать не может
+        with self.assertRaises(GameError) as ctx:
+            store.draw_croc(code, p0["id"], p0["token"], 1, 0, 8, 0, [10, 10], gen + 1)
+        self.assertEqual(ctx.exception.code, "forbidden")
+        # новый ведущий рисует в новом поколении
+        st = store.draw_croc(code, p1["id"], p1["token"], 1, 3, 14, 0, [10, 20, 30, 40], gen + 1)
+        self.assertEqual(st["croc_draw"], [{"id": 1, "c": 3, "w": 14, "p": [10, 20, 30, 40]}])
+
+        # доигрываем пропусками до итогов: доска и счётчики рисования сбрасываются
+        st = store.skip_croc(code, p1["id"], p1["token"])
+        self.assertEqual(st["croc_draw"][0]["id"], 1)
+        st = store.next_croc(code, p0["id"], p0["token"])
+        for _ in range(3):
+            expl_now = croc_explainer(players, st)
+            st = store.skip_croc(code, expl_now["id"], expl_now["token"])
+            st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["croc_draw"], [])
+        self.assertEqual(st["croc_draw_version"], 0)
+        self.assertEqual(st["croc_draw_gen"], 0)
+        self.assertEqual(st["croc_total"], 5)
+        # в итогах рисовать нельзя
+        with self.assertRaises(GameError) as ctx:
+            store.draw_croc(code, p0["id"], p0["token"], 1, 0, 8, 0, [1, 1], 0)
+        self.assertEqual(ctx.exception.code, "conflict")
+        st = store.to_lobby(code, p0["id"], p0["token"])
+        self.assertEqual((st["croc_draw"], st["croc_draw_version"], st["croc_draw_gen"]), ([], 0, 0))
+
+    def test_croc_draw_validation_clear_and_limits(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        p0, p1, p2 = players
+        expl = p0
+        gen = st["croc_draw_gen"]
+        ver0 = st["croc_draw_version"]
+
+        draw_default_points = [10, 10, 20, 20]
+
+        def draw(pid=p0["id"], token=None, sid=1, color=0, width=8, offset=0,
+                 points=draw_default_points, g=gen):
+            return store.draw_croc(
+                code, pid, token if token is not None else p0["token"], sid, color, width,
+                offset, points, g,
+            )
+
+        def bad(expected_code, expected_status=400, **kw):
+            with self.assertRaises(GameError) as ctx:
+                draw(**kw)
+            self.assertEqual(
+                (ctx.exception.code, ctx.exception.status), (expected_code, expected_status), kw,
+            )
+            return ctx.exception
+
+        # рисовать и очищать может только ведущий
+        for pid, token in ((p1["id"], p1["token"]), (p2["id"], p2["token"])):
+            with self.assertRaises(GameError) as ctx:
+                store.draw_croc(code, pid, token, 1, 0, 8, 0, [1, 1], gen)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+            with self.assertRaises(GameError) as ctx:
+                store.clear_croc_draw(code, pid, token)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        # удалённый игрок / чужой токен — сессия не распознана
+        with self.assertRaises(GameError) as ctx:
+            store.draw_croc(code, p1["id"], "wrong-token", 1, 0, 8, 0, [1, 1], gen)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("session_lost", 403))
+        self.assertEqual(store._rooms[code].croc_draw, [])
+
+        # валидация параметров штриха
+        for bad_sid in (0, -1, 1_000_001, 1.5, True, "1", None):
+            bad("bad_request", sid=bad_sid)
+        for bad_color in (-1, CROC_DRAW_COLORS, 7.1, True, "1", None):
+            bad("bad_request", color=bad_color)
+        for bad_width in (CROC_DRAW_MIN_WIDTH - 1, CROC_DRAW_MAX_WIDTH + 1, 8.5, True, "8", None):
+            bad("bad_request", width=bad_width)
+        for bad_offset in (-1, CROC_DRAW_MAX_POINTS + 1, 1.5, True, "0", None):
+            bad("bad_request", offset=bad_offset)
+        for bad_gen in (-1, 1_000_001, 1.5, True, "1", None):
+            bad("bad_request", g=bad_gen)
+        bad("draw_conflict", 409, g=gen + 5)
+        bad("draw_conflict", 409, g=gen, points=[1, 1], offset=1)  # offset без такого штриха
+        for bad_points in (
+            [], [1], [1, 2, 3], "x", 5, None, (1, 2), {"x": 1},
+            [True, 1], [1, False], [1.0, 2], ["1", 2],
+            [-1, 0], [CROC_DRAW_W + 1, 0], [0, -1], [0, CROC_DRAW_H + 1],
+            [0, 0] * (CROC_DRAW_MAX_POINTS_PER_REQUEST + 1),
+        ):
+            bad("bad_request", points=bad_points)
+        self.assertEqual(store._rooms[code].croc_draw, [])
+        self.assertEqual(store._rooms[code].croc_draw_version, ver0)
+
+        # границы допустимых значений проходят
+        st = draw(sid=5, color=CROC_DRAW_COLORS - 1, width=CROC_DRAW_MIN_WIDTH,
+                  points=[0, 0, CROC_DRAW_W, CROC_DRAW_H])
+        self.assertEqual(st["croc_draw"], [{
+            "id": 5, "c": CROC_DRAW_COLORS - 1, "w": CROC_DRAW_MIN_WIDTH,
+            "p": [0, 0, CROC_DRAW_W, CROC_DRAW_H],
+        }])
+        st = draw(sid=6, width=CROC_DRAW_MAX_WIDTH, points=[500, 320])
+        self.assertEqual(st["croc_draw"][1]["p"], [500, 320])
+        # параметры уже созданного штриха менять нельзя
+        for kw in (
+            {"sid": 5, "color": 2, "width": CROC_DRAW_MIN_WIDTH},
+            {"sid": 6, "color": 0, "width": 9},
+        ):
+            with self.assertRaises(GameError) as ctx:
+                draw(**kw)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400))
+
+        # очистка: доска пуста, версия и поколение выросли, старые запросы отклоняются
+        ver_before = st["croc_draw_version"]
+        st = store.clear_croc_draw(code, expl["id"], expl["token"])
+        self.assertEqual(st["croc_draw"], [])
+        self.assertEqual(st["croc_draw_version"], ver_before + 1)
+        self.assertEqual(st["croc_draw_gen"], gen + 1)
+        g2 = st["croc_draw_gen"]
+        with self.assertRaises(GameError) as ctx:
+            draw(sid=1, g=gen)
+        self.assertEqual(ctx.exception.code, "draw_conflict")
+        # повторная очистка пустой доски тоже безопасна
+        st = store.clear_croc_draw(code, expl["id"], expl["token"])
+        self.assertEqual((st["croc_draw"], st["croc_draw_gen"]), ([], g2 + 1))
+        g3 = st["croc_draw_gen"]
+
+        # лимит точек: 6000 пар суммарно, кусками по 600 пар
+        chunk = [0, 0] * CROC_DRAW_MAX_POINTS_PER_REQUEST
+        for i in range(CROC_DRAW_MAX_POINTS // CROC_DRAW_MAX_POINTS_PER_REQUEST):
+            st = draw(sid=10, g=g3, offset=i * CROC_DRAW_MAX_POINTS_PER_REQUEST, points=chunk,
+                      width=4, color=0)
+        self.assertEqual(len(st["croc_draw"]), 1)
+        self.assertEqual(len(st["croc_draw"][0]["p"]) // 2, CROC_DRAW_MAX_POINTS)
+        full_points_ver = st["croc_draw_version"]
+        with self.assertRaises(GameError) as ctx:
+            draw(sid=10, g=g3, offset=CROC_DRAW_MAX_POINTS, points=[1, 1], width=4, color=0)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("draw_full", 409))
+        with self.assertRaises(GameError) as ctx:
+            draw(sid=11, g=g3, points=[1, 1])
+        self.assertEqual(ctx.exception.code, "draw_full")
+        self.assertEqual(store._rooms[code].croc_draw_version, full_points_ver)
+        # дубликат уже принятого куска проходит, даже когда лимит достигнут — он ничего не добавляет
+        st = draw(sid=10, g=g3, offset=0, points=chunk, width=4, color=0)
+        self.assertEqual(st["croc_draw_version"], full_points_ver)
+
+        # лимит штрихов: после очистки можно создать ровно 400
+        st = store.clear_croc_draw(code, expl["id"], expl["token"])
+        g4 = st["croc_draw_gen"]
+        for sid in range(1, CROC_DRAW_MAX_STROKES + 1):
+            draw(sid=sid, g=g4, points=[sid % (CROC_DRAW_W + 1), 0], width=2, color=0)
+        room = store._rooms[code]
+        self.assertEqual(len(room.croc_draw), CROC_DRAW_MAX_STROKES)
+        with self.assertRaises(GameError) as ctx:
+            draw(sid=CROC_DRAW_MAX_STROKES + 1, g=g4, points=[1, 1])
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("draw_full", 409))
+        self.assertEqual(len(room.croc_draw), CROC_DRAW_MAX_STROKES)
 
 
 if __name__ == "__main__":

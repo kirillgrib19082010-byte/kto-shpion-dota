@@ -71,7 +71,7 @@ from crocodile import (
 from themes import THEMES
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -105,7 +105,8 @@ WHOAMI_MAX_LEN = 40
 WHOAMI_POINTS_GUESSER = 3
 WHOAMI_POINTS_OTHERS = 1
 
-# «Dota-крокодил»: ведущий объясняет слово подсказками, остальные угадывают
+# «Dota-крокодил»: ведущий рисует слово на доске (и может подсказать текстом),
+# остальные угадывают
 CROC_WORDS_PER_GAME = 5
 CROC_CLUE_SECONDS = 90
 CROC_REVEAL_SECONDS = 20
@@ -113,6 +114,16 @@ CROC_CLUE_MAX_LEN = 160
 CROC_GUESS_MAX_LEN = 60
 CROC_POINTS_GUESSER = 2
 CROC_POINTS_EXPLAINER = 1
+# Доска для рисования: координаты в логической системе 1000×640, точки — целые.
+# Цвета 0..6 — кисти, 7 — ластик (стирает белым цветом фона доски).
+CROC_DRAW_W = 1000
+CROC_DRAW_H = 640
+CROC_DRAW_COLORS = 8
+CROC_DRAW_MIN_WIDTH = 2
+CROC_DRAW_MAX_WIDTH = 32
+CROC_DRAW_MAX_STROKES = 400
+CROC_DRAW_MAX_POINTS = 6000  # всего пар координат на доске
+CROC_DRAW_MAX_POINTS_PER_REQUEST = 600  # пар координат за один запрос
 
 FACT_PHASES = ("facts_writing", "facts_guessing", "facts_reveal")
 WHOAMI_PHASES = ("whoami_submit", "whoami_vote", "whoami_guess")
@@ -214,6 +225,11 @@ class Room:
     croc_skipped: bool = False
     croc_winner_id: str | None = None
     croc_turn_log: list[dict[str, Any]] = field(default_factory=list)
+    # Доска ведущего: штрихи {"id", "c", "w", "p"}, версия для синхронизации
+    # и поколение (растёт при очистке/новом слове — старые запросы рисования отклоняются)
+    croc_draw: list[dict[str, Any]] = field(default_factory=list)
+    croc_draw_version: int = 0
+    croc_draw_gen: int = 0
     notice: str = ""
     updated_at: float = 0.0
 
@@ -806,6 +822,98 @@ class GameStore:
             self._begin_croc_turn_locked(room, now)
             return self._serialize_locked(room, player.id, now)
 
+    def draw_croc(
+        self, code: Any, player_id: Any, token: Any, stroke_id: Any, color: Any,
+        width: Any, offset: Any, points: Any, gen: Any,
+    ) -> dict[str, Any]:
+        """Ведущий добавляет порцию точек к штриху на доске (новый штрих или продолжение).
+
+        `offset` — сколько пар координат этого штриха уже было отправлено раньше:
+        повторная отправка того же куска (например, после обрыва сети) безопасна.
+        `gen` — поколение доски: после «Очистить» или смены слова старые запросы
+        отклоняются, чтобы не вернуть на доску стёртое.
+        """
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "croc_clue":
+                raise GameError("Сейчас не время рисовать.", 409, "conflict")
+            if player.id != room.croc_explainer_id:
+                raise GameError("Рисует только ведущий.", 403, "forbidden")
+            g = self._norm_croc_int(gen, 0, 1_000_000, "Некорректное поколение доски.")
+            if g != room.croc_draw_gen:
+                raise GameError(
+                    "Доска уже обновилась — начни штрих заново.", 409, "draw_conflict",
+                )
+            sid = self._norm_croc_int(stroke_id, 1, 1_000_000, "Некорректный номер штриха.")
+            c = self._norm_croc_int(color, 0, CROC_DRAW_COLORS - 1, "Некорректный цвет кисти.")
+            w = self._norm_croc_int(
+                width, CROC_DRAW_MIN_WIDTH, CROC_DRAW_MAX_WIDTH, "Некорректная толщина кисти.",
+            )
+            off = self._norm_croc_int(offset, 0, CROC_DRAW_MAX_POINTS, "Некорректная позиция штриха.")
+            pts = self._norm_croc_points(points)
+            pairs = len(pts) // 2
+            used = sum(len(s["p"]) // 2 for s in room.croc_draw)
+            stroke = next((s for s in room.croc_draw if s["id"] == sid), None)
+            if stroke is None:
+                if off != 0:
+                    raise GameError(
+                        "Штрих не найден на доске — начни его заново.", 409, "draw_conflict",
+                    )
+                if len(room.croc_draw) >= CROC_DRAW_MAX_STROKES:
+                    raise GameError(
+                        "На доске слишком много штрихов — нажми «Очистить».", 409, "draw_full",
+                    )
+                if used + pairs > CROC_DRAW_MAX_POINTS:
+                    raise GameError(
+                        "Рисунок слишком большой — нажми «Очистить».", 409, "draw_full",
+                    )
+                room.croc_draw.append({"id": sid, "c": c, "w": w, "p": pts})
+            else:
+                if stroke["c"] != c or stroke["w"] != w:
+                    raise GameError(
+                        "Параметры кисти не совпадают с началом штриха.", 400, "bad_request",
+                    )
+                current = len(stroke["p"]) // 2
+                if off < current:
+                    if off + pairs <= current:
+                        # повтор уже принятого куска — ничего не меняем
+                        return self._serialize_locked(room, player.id, now)
+                    raise GameError(
+                        "Штрих на доске устарел — начни его заново.", 409, "draw_conflict",
+                    )
+                if off > current:
+                    raise GameError(
+                        "Штрих на доске устарел — начни его заново.", 409, "draw_conflict",
+                    )
+                if used + pairs > CROC_DRAW_MAX_POINTS:
+                    raise GameError(
+                        "Рисунок слишком большой — нажми «Очистить».", 409, "draw_full",
+                    )
+                stroke["p"].extend(pts)
+            room.croc_draw_version += 1
+            room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
+    def clear_croc_draw(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
+        """Ведущий очищает доску целиком."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "croc_clue":
+                raise GameError("Сейчас не время рисовать.", 409, "conflict")
+            if player.id != room.croc_explainer_id:
+                raise GameError("Рисует только ведущий.", 403, "forbidden")
+            room.croc_draw = []
+            room.croc_draw_version += 1
+            room.croc_draw_gen += 1
+            room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
     def to_lobby(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
@@ -1070,6 +1178,9 @@ class GameStore:
         room.croc_skipped = False
         room.croc_winner_id = None
         room.croc_turn_log = []
+        room.croc_draw = []
+        room.croc_draw_version = 0
+        room.croc_draw_gen = 0
 
     # ------------------------------------------------------------------ #
     #  «Два факта и ложь»: внутренние помощники                           #
@@ -1468,6 +1579,28 @@ class GameStore:
         return text
 
     @staticmethod
+    def _norm_croc_int(raw: Any, lo: int, hi: int, msg: str) -> int:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < lo or raw > hi:
+            raise GameError(msg, 400, "bad_request")
+        return raw
+
+    @staticmethod
+    def _norm_croc_points(raw: Any) -> list[int]:
+        if not isinstance(raw, list) or len(raw) < 2 or len(raw) % 2 != 0:
+            raise GameError("Некорректные точки штриха.", 400, "bad_request")
+        if len(raw) // 2 > CROC_DRAW_MAX_POINTS_PER_REQUEST:
+            raise GameError("Слишком длинный штрих за раз.", 400, "bad_request")
+        out: list[int] = []
+        for i, v in enumerate(raw):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise GameError("Координаты штриха должны быть целыми числами.", 400, "bad_request")
+            limit = CROC_DRAW_W if i % 2 == 0 else CROC_DRAW_H
+            if v < 0 or v > limit:
+                raise GameError("Точка рисунка вне доски.", 400, "bad_request")
+            out.append(v)
+        return out
+
+    @staticmethod
     def _push_croc_feed_locked(
         room: Room, kind: str, author_id: str | None,
         author_name: str | None, text: str,
@@ -1522,6 +1655,9 @@ class GameStore:
         room.croc_guessed_by_name = None
         room.croc_timed_out = False
         room.croc_skipped = False
+        room.croc_draw = []
+        room.croc_draw_version += 1
+        room.croc_draw_gen += 1
         room.phase = "croc_clue"
         room.phase_started_at = now
         room.updated_at = now
@@ -1887,11 +2023,20 @@ class GameStore:
             "croc_skipped": False,
             "croc_winner_id": None,
             "croc_summary": [],
+            "croc_draw": [],
+            "croc_draw_version": 0,
+            "croc_draw_gen": 0,
             "croc_constraints": {
                 "words_per_game": CROC_WORDS_PER_GAME, "clue_seconds": CROC_CLUE_SECONDS,
                 "reveal_seconds": CROC_REVEAL_SECONDS, "clue_max_len": CROC_CLUE_MAX_LEN,
                 "guess_max_len": CROC_GUESS_MAX_LEN, "points_guesser": CROC_POINTS_GUESSER,
                 "points_explainer": CROC_POINTS_EXPLAINER,
+                "draw_w": CROC_DRAW_W, "draw_h": CROC_DRAW_H,
+                "draw_colors": CROC_DRAW_COLORS,
+                "draw_min_width": CROC_DRAW_MIN_WIDTH, "draw_max_width": CROC_DRAW_MAX_WIDTH,
+                "draw_max_strokes": CROC_DRAW_MAX_STROKES,
+                "draw_max_points": CROC_DRAW_MAX_POINTS,
+                "draw_max_points_per_request": CROC_DRAW_MAX_POINTS_PER_REQUEST,
             },
             "themes_left": len(self._available_themes_locked()),
             "themes_total": len(self._themes),
@@ -2023,6 +2168,12 @@ class GameStore:
             out["croc_explainer_id"] = explainer_id
             out["croc_explainer_name"] = room.croc_explainer_name or names.get(explainer_id, "—")
             out["croc_feed"] = [dict(item) for item in room.croc_feed]
+            out["croc_draw"] = [
+                {"id": int(s["id"]), "c": int(s["c"]), "w": int(s["w"]), "p": list(s["p"])}
+                for s in room.croc_draw
+            ]
+            out["croc_draw_version"] = int(room.croc_draw_version)
+            out["croc_draw_gen"] = int(room.croc_draw_gen)
             you["is_croc_explainer"] = is_explainer
             if phase == "croc_clue":
                 # Слово видит только ведущий; угадывающие не получают его даже в API.
