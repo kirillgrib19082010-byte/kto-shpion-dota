@@ -71,6 +71,11 @@ ACTION_ROUTES = {
     "/api/croc-clear",
     "/api/croc-skip",
     "/api/croc-next",
+    "/api/quiz-answer",
+    "/api/quiz-next",
+    "/api/codenames-clue",
+    "/api/codenames-guess",
+    "/api/codenames-end-turn",
     "/api/to-lobby",
     "/api/leave",
 }
@@ -302,6 +307,18 @@ class GameRequestHandler(BaseHTTPRequestHandler):
             state = store.skip_croc(code, player_id, token)
         elif path == "/api/croc-next":
             state = store.next_croc(code, player_id, token)
+        elif path == "/api/quiz-answer":
+            state = store.answer_quiz(code, player_id, token, data.get("option_id"))
+        elif path == "/api/quiz-next":
+            state = store.next_quiz(code, player_id, token)
+        elif path == "/api/codenames-clue":
+            state = store.submit_codenames_clue(
+                code, player_id, token, data.get("word"), data.get("number"),
+            )
+        elif path == "/api/codenames-guess":
+            state = store.guess_codenames(code, player_id, token, data.get("index"))
+        elif path == "/api/codenames-end-turn":
+            state = store.end_codenames_turn(code, player_id, token)
         elif path == "/api/to-lobby":
             state = store.to_lobby(code, player_id, token)
         elif path == "/api/leave":

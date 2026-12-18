@@ -1,4 +1,5 @@
-"""Логика настольных игр для компании: «Кто шпион?» и «Два факта и ложь».
+"""Логика настольных игр для компании: «Кто шпион?», «Два факта и ложь»,
+«Кто я?», «Dota-крокодил» и «Дота-квиз».
 
 Игра «Кто шпион?» (режим mode="spy"), правила раунда:
 - случайная тема из колоды достаётся всем мирным (название + описание);
@@ -41,19 +42,42 @@
   ход: угадавший получает +2, ведущий +1; если время вышло или слово пропустили —
   очков никому; после 5 слов побеждает тот, у кого больше очков за игру.
 
-Темы «Шпиона» расходуются навсегда: выпавшая тема помечается использованной в
-JSON-файле и больше не выпадает ни в этой комнате, ни в новых комнатах,
-ни после перезапуска сервера. Комнаты и очки хранятся в памяти.
+Игра «Дота-квиз» (режим mode="quiz"):
+- 5 вопросов: показывается описание героя или предмета Dota 2 и 4 варианта
+  ответа (правильный и 3 приманки из той же категории);
+- все игроки одновременно выбирают вариант (25 секунд на вопрос, ответ один —
+  поменять его нельзя); правильный ответ даёт +2, а первый верно ответивший
+  получает ещё +1 бонусом за скорость;
+- когда ответили все, вопрос сразу раскрывается: видны правильный вариант,
+  кто что выбрал и очки; хост открывает следующий вопрос или через 20 секунд
+  он сменится сам; после 5 вопросов побеждает тот, у кого больше всех очков
+  за игру, при равенстве — ничья.
+
+Игра «Кодовые имена: Dota 2» (режим mode="codenames"):
+- две команды — Radiant и Dire — и поле 5×5 из 25 случайных слов Dota 2;
+- у первой команды 9 своих карточек, у второй 8, ещё 7 нейтральных и 1 Убийца;
+- в каждой команде случайный капитан; капитаны видят ключ-карту (кому
+  принадлежит каждая карточка), оперативники — только открытые карточки;
+- ход: капитан даёт подсказку «одно слово — число» (запрещены слова с поля
+  и однокоренные), затем оперативники открывают карточки: можно сделать на
+  одну попытку больше, чем названо; свою карточку — продолжаем, чужую или
+  нейтральную — ход переходит сопернику; Убийца сразу приносит поражение;
+- команда может добровольно закончить ход после хотя бы одной попытки;
+- побеждает команда, первой открывшая все свои карточки (или если соперник
+  открыл Убийцу); каждый игрок победившей команды получает +3 очка.
+
+Темы «Шпиона» расходуются только внутри комнаты: выпавшая тема помечается
+использованной в этой комнате и больше не выпадает в ней до конца её жизни.
+В новой комнате колода снова полная, поэтому темы могут повторяться в разных
+комнатах. Комнаты и очки хранятся в памяти.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import random
 import re
 import secrets
-import sys
 import threading
 import time
 import uuid
@@ -61,6 +85,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from codenames import CODENAMES_WORDS, clue_violates_board
 from crocodile import (
     CROCODILE_BY_ID,
     CROCODILE_WORDS,
@@ -71,7 +96,7 @@ from crocodile import (
 from themes import THEMES
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "2.6.0"
+VERSION = "2.7.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -83,13 +108,15 @@ JUDGE_SECONDS = 60
 GUESS_MAX_LEN = 60
 SPY_FIRST_SPEAKER_WEIGHT = 0.75  # шпион может говорить первым, но чуть реже мирного
 
-# Игры: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил»
-MODES = ("spy", "facts", "whoami", "croc")
+# Игры: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз», «Кодовые имена»
+MODES = ("spy", "facts", "whoami", "croc", "quiz", "codenames")
 MODE_LABELS = {
     "spy": "Кто шпион?",
     "facts": "Два факта и ложь",
     "whoami": "Кто я?",
     "croc": "Dota-крокодил",
+    "quiz": "Дота-квиз",
+    "codenames": "Кодовые имена",
 }
 FACT_WRITE_SECONDS = 180
 FACT_GUESS_SECONDS = 45
@@ -125,12 +152,39 @@ CROC_DRAW_MAX_STROKES = 400
 CROC_DRAW_MAX_POINTS = 6000  # всего пар координат на доске
 CROC_DRAW_MAX_POINTS_PER_REQUEST = 600  # пар координат за один запрос
 
+# «Дота-квиз»: 5 вопросов «угадай героя или предмет по описанию»
+QUIZ_QUESTIONS = 5
+QUIZ_QUESTION_SECONDS = 25
+QUIZ_REVEAL_SECONDS = 20
+QUIZ_OPTIONS = 4
+QUIZ_POINTS_CORRECT = 2
+QUIZ_POINTS_SPEED = 1
+QUIZ_CATEGORY_LABELS = {"heroes": "Герой", "items": "Предмет"}
+
+# «Кодовые имена: Dota 2»: поле 5×5, две команды, капитаны и оперативники
+CODENAMES_TEAMS = ("radiant", "dire")
+CODENAMES_TEAM_LABELS = {"radiant": "Radiant", "dire": "Dire"}
+CODENAMES_GRID = 25
+CODENAMES_SIZE = 5
+CODENAMES_FIRST_CARDS = 9
+CODENAMES_SECOND_CARDS = 8
+CODENAMES_NEUTRAL_CARDS = 7
+CODENAMES_ASSASSIN_CARDS = 1
+CODENAMES_CLUE_SECONDS = 120
+CODENAMES_GUESS_SECONDS = 90
+CODENAMES_CLUE_MAX_LEN = 40
+CODENAMES_MIN_NUMBER = 1
+CODENAMES_MAX_NUMBER = 9
+CODENAMES_POINTS_WIN = 3
+
 FACT_PHASES = ("facts_writing", "facts_guessing", "facts_reveal")
 WHOAMI_PHASES = ("whoami_submit", "whoami_vote", "whoami_guess")
 CROC_PHASES = ("croc_clue", "croc_reveal")
+QUIZ_PHASES = ("quiz_question", "quiz_reveal")
+CODENAMES_PHASES = ("codenames_clue", "codenames_guess")
 ACTIVE_PHASES = (
     ("playing", "voting", "spy_guess", "judging")
-    + FACT_PHASES + WHOAMI_PHASES + CROC_PHASES
+    + FACT_PHASES + WHOAMI_PHASES + CROC_PHASES + QUIZ_PHASES + CODENAMES_PHASES
 )
 NAME_MAX = 18
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -171,14 +225,20 @@ class Room:
     code: str
     players: list[Player] = field(default_factory=list)
     host_id: str | None = None
-    mode: str = "spy"  # spy | facts | whoami
+    mode: str = "spy"  # spy | facts | whoami | croc | quiz | codenames
     # lobby | playing | voting | spy_guess | judging | result
     #       | facts_writing | facts_guessing | facts_reveal | result
     #       | whoami_submit | whoami_vote | whoami_guess | result
+    #       | croc_clue | croc_reveal | result
+    #       | quiz_question | quiz_reveal | result
+    #       | codenames_clue | codenames_guess | result
     phase: str = "lobby"
     round_number: int = 0
     settings: dict[str, int] = field(default_factory=lambda: {"round_seconds": DEFAULT_ROUND_SECONDS})
     theme: dict[str, str] | None = None
+    # Темы, уже выпадавшие в этой комнате: в новой комнате набор пустой,
+    # поэтому колода там снова полная и темы могут повторяться.
+    used_theme_ids: set[str] = field(default_factory=set)
     spy_id: str | None = None
     spy_name: str | None = None
     participants: list[str] = field(default_factory=list)
@@ -230,6 +290,30 @@ class Room:
     croc_draw: list[dict[str, Any]] = field(default_factory=list)
     croc_draw_version: int = 0
     croc_draw_gen: int = 0
+    # «Дота-квиз»: вопросы партии, текущий вопрос, ответы, первые верные и итоги
+    quiz_questions: list[dict[str, Any]] = field(default_factory=list)
+    quiz_index: int = 0
+    quiz_answers: dict[str, str] = field(default_factory=dict)
+    quiz_first_correct_id: str | None = None
+    quiz_timed_out: bool = False
+    quiz_winner_id: str | None = None
+    quiz_log: list[dict[str, Any]] = field(default_factory=list)
+    # «Кодовые имена»: команды, капитаны, поле 5×5, подсказка и текущий ход
+    codenames_teams: dict[str, list[str]] = field(
+        default_factory=lambda: {"radiant": [], "dire": []}
+    )
+    codenames_captains: dict[str, str | None] = field(
+        default_factory=lambda: {"radiant": None, "dire": None}
+    )
+    codenames_board: list[dict[str, Any]] = field(default_factory=list)
+    codenames_start_team: str | None = None
+    codenames_turn_team: str | None = None
+    codenames_clue_word: str | None = None
+    codenames_clue_number: int = 0
+    codenames_guesses_left: int = 0
+    codenames_turn_guesses: int = 0
+    codenames_winner_team: str | None = None
+    codenames_log: list[dict[str, Any]] = field(default_factory=list)
     notice: str = ""
     updated_at: float = 0.0
 
@@ -267,12 +351,9 @@ class GameStore:
         self._theme_order = {t["id"]: i for i, t in enumerate(self._themes)}
         self._rng = rng or random.Random()
         self._now = now_func or time.time
-        self._persist = persist
-        self._used_file: Path | None = None
-        if persist:
-            self._used_file = Path(used_file) if used_file is not None else default_used_file()
-        self._used_ids: set[str] = set()
-        self._load_used_locked()
+        # used_file/persist оставлены в сигнатуре для совместимости: темы теперь
+        # расходуются только внутри комнаты и на диск не сохраняются.
+        _ = (used_file, persist)
 
     # ------------------------------------------------------------------ #
     #  Колода и учёт использованных тем                                  #
@@ -305,61 +386,23 @@ class GameStore:
     def themes_total(self) -> int:
         return len(self._themes)
 
-    def themes_left(self) -> int:
+    def themes_left(self, room: Room | None = None) -> int:
+        """Сколько тем осталось в комнате (без комнаты — полная колода новой комнаты)."""
         with self._lock:
-            return len(self._available_themes_locked())
+            if room is None:
+                return len(self._themes)
+            return len(self._available_themes_locked(room))
 
     def used_theme_ids(self) -> list[str]:
+        """Все темы, выпадавшие в комнатах этого сервера (объединение по комнатам)."""
         with self._lock:
-            return [t["id"] for t in self._themes if t["id"] in self._used_ids]
+            used: set[str] = set()
+            for room in self._rooms.values():
+                used |= room.used_theme_ids
+            return [t["id"] for t in self._themes if t["id"] in used]
 
-    def _available_themes_locked(self) -> list[dict[str, str]]:
-        return [t for t in self._themes if t["id"] not in self._used_ids]
-
-    def _load_used_locked(self) -> None:
-        path = self._used_file
-        if path is None:
-            return
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            print(f"[game] не удалось прочитать {path}: {exc}", file=sys.stderr, flush=True)
-            return
-        try:
-            data = json.loads(raw)
-        except (ValueError, TypeError):
-            print(f"[game] файл {path} повреждён — начинаем с чистого списка тем.", file=sys.stderr, flush=True)
-            return
-        ids = data.get("used_theme_ids") if isinstance(data, dict) else data
-        if not isinstance(ids, list):
-            return
-        self._used_ids = {
-            x for x in ids if isinstance(x, str) and x in self._theme_by_id
-        }
-
-    def _save_used_locked(self) -> bool:
-        path = self._used_file
-        if path is None:
-            return True
-        payload = {
-            "version": 1,
-            "used_theme_ids": sorted(self._used_ids, key=lambda tid: self._theme_order.get(tid, 0)),
-        }
-        tmp = path.with_name(path.name + ".tmp")
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, path)
-            return True
-        except OSError as exc:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            print(f"[game] не удалось сохранить использованные темы в {path}: {exc}", file=sys.stderr, flush=True)
-            return False
+    def _available_themes_locked(self, room: Room) -> list[dict[str, str]]:
+        return [t for t in self._themes if t["id"] not in room.used_theme_ids]
 
     # ------------------------------------------------------------------ #
     #  Публичные операции                                                #
@@ -431,7 +474,7 @@ class GameStore:
             return self._serialize_locked(room, player.id, now)
 
     def set_mode(self, code: Any, player_id: Any, token: Any, mode: Any) -> dict[str, Any]:
-        """Хост выбирает игру в лобби: «Кто шпион?», «Два факта и ложь» или «Кто я?»."""
+        """Хост выбирает игру в лобби (все режимы из MODES)."""
         with self._lock:
             now = self._now()
             room = self._get_room_locked(code)
@@ -474,10 +517,16 @@ class GameStore:
             if room.mode == "croc":
                 self._start_croc_locked(room, now)
                 return self._serialize_locked(room, player.id, now)
-            available = self._available_themes_locked()
+            if room.mode == "quiz":
+                self._start_quiz_locked(room, now)
+                return self._serialize_locked(room, player.id, now)
+            if room.mode == "codenames":
+                self._start_codenames_locked(room, now)
+                return self._serialize_locked(room, player.id, now)
+            available = self._available_themes_locked(room)
             if not available:
                 raise GameError(
-                    "Темы закончились: все темы из колоды уже сыграны. Добавьте новые темы в колоду!",
+                    "Темы закончились: в этой комнате сыграны все темы колоды. Создайте новую комнату — там колода снова полная!",
                     409, "no_themes",
                 )
             self._clear_round_locked(room)
@@ -489,9 +538,8 @@ class GameStore:
             room.spy_id = spy.id
             room.spy_name = spy.name
             room.participants = [p.id for p in room.players]
-            # Тема выпала — сразу считаем её использованной и сохраняем на диск.
-            self._used_ids.add(theme["id"])
-            self._save_used_locked()
+            # Тема выпала — в этой комнате она больше не появится; в новой комнате колода полная.
+            room.used_theme_ids.add(theme["id"])
             room.phase = "playing"
             room.started_at = now
             room.phase_started_at = now
@@ -914,6 +962,190 @@ class GameStore:
             room.updated_at = now
             return self._serialize_locked(room, player.id, now)
 
+    # ------------------------------------------------------------------ #
+    #  «Дота-квиз»                                                         #
+    # ------------------------------------------------------------------ #
+
+    def answer_quiz(self, code: Any, player_id: Any, token: Any, option_id: Any) -> dict[str, Any]:
+        """Игрок выбирает один из четырёх вариантов ответа на текущий вопрос квиза."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "quiz_question":
+                raise GameError("Сейчас не время отвечать на вопрос.", 409, "conflict")
+            if player.id not in room.participants:
+                raise GameError("Ты не участвуешь в этой игре.", 403, "forbidden")
+            question = self._quiz_question_locked(room)
+            if question is None:
+                raise GameError("Сейчас нет активного вопроса.", 409, "conflict")
+            options = question.get("options", [])
+            if not isinstance(option_id, str) or not any(o["id"] == option_id for o in options):
+                raise GameError("Выбери один из вариантов ответа.", 400, "bad_request")
+            if player.id in room.quiz_answers:
+                raise GameError("Ты уже ответил(а) на этот вопрос — ждём остальных.", 409, "already_answered")
+            room.quiz_answers[player.id] = option_id
+            if option_id == question["correct_id"] and room.quiz_first_correct_id is None:
+                room.quiz_first_correct_id = player.id
+            room.updated_at = now
+            self._maybe_reveal_quiz_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
+    def next_quiz(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
+        """Хост открывает следующий вопрос после раскрытия (или завершает игру)."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            self._require_host(room, player)
+            if room.phase != "quiz_reveal":
+                raise GameError("Сейчас не время переходить к следующему вопросу.", 409, "conflict")
+            room.quiz_index += 1
+            self._begin_quiz_question_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
+    # ------------------------------------------------------------------ #
+    #  «Кодовые имена: Dota 2»                                             #
+    # ------------------------------------------------------------------ #
+
+    def submit_codenames_clue(self, code: Any, player_id: Any, token: Any,
+                              word: Any, number: Any) -> dict[str, Any]:
+        """Капитан ходящей команды даёт подсказку «одно слово — число»."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "codenames_clue":
+                raise GameError("Сейчас не время давать подсказку.", 409, "conflict")
+            team = room.codenames_turn_team
+            if team not in CODENAMES_TEAMS:
+                raise GameError("Сейчас не время давать подсказку.", 409, "conflict")
+            if room.codenames_captains.get(team) != player.id:
+                raise GameError(
+                    f"Подсказку даёт только капитан команды {CODENAMES_TEAM_LABELS[team]}.",
+                    403, "forbidden",
+                )
+            clean_word = self._norm_codenames_clue_word(word)
+            clean_number = self._norm_codenames_number(number)
+            board_words = [card["word"] for card in room.codenames_board]
+            if clue_violates_board(clean_word, board_words):
+                raise GameError(
+                    "Подсказка не должна называть слово с поля или однокоренное ему.",
+                    400, "clue_violates",
+                )
+            room.codenames_clue_word = clean_word
+            room.codenames_clue_number = clean_number
+            room.codenames_guesses_left = clean_number + 1
+            room.codenames_turn_guesses = 0
+            room.codenames_log.append({
+                "type": "clue",
+                "team": team,
+                "captain_id": player.id,
+                "captain_name": player.name,
+                "word": clean_word,
+                "number": clean_number,
+            })
+            room.phase = "codenames_guess"
+            room.phase_started_at = now
+            room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
+    def guess_codenames(self, code: Any, player_id: Any, token: Any, index: Any) -> dict[str, Any]:
+        """Оперативник ходящей команды открывает карточку на поле."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "codenames_guess":
+                raise GameError("Сейчас не время открывать карточки.", 409, "conflict")
+            team = room.codenames_turn_team
+            if team not in CODENAMES_TEAMS:
+                raise GameError("Сейчас не время открывать карточки.", 409, "conflict")
+            guessers = self._codenames_guessers_locked(room, team)
+            if player.id not in guessers:
+                if self._codenames_team_of_locked(room, player.id) == team:
+                    raise GameError(
+                        "Карточки открывают оперативники, а не капитан.", 403, "forbidden",
+                    )
+                raise GameError(
+                    f"Сейчас ход команды {CODENAMES_TEAM_LABELS[team]} — дождись своей очереди.",
+                    403, "forbidden",
+                )
+            idx = self._norm_codenames_index(index, len(room.codenames_board))
+            card = room.codenames_board[idx]
+            if card["revealed"]:
+                raise GameError("Эта карточка уже открыта.", 409, "card_revealed")
+            card["revealed"] = True
+            room.codenames_turn_guesses += 1
+            room.codenames_guesses_left = max(0, room.codenames_guesses_left - 1)
+            owner = card["owner"]
+            other = self._codenames_other_team(team)
+            room.codenames_log.append({
+                "type": "guess",
+                "team": team,
+                "player_id": player.id,
+                "player_name": player.name,
+                "index": idx,
+                "word": card["word"],
+                "owner": owner,
+            })
+            if owner == "assassin":
+                self._finish_codenames_game_locked(
+                    room, other,
+                    f"Команда {CODENAMES_TEAM_LABELS[team]} открыла Убийцу — "
+                    f"победа команды {CODENAMES_TEAM_LABELS[other]}!",
+                    now,
+                )
+                return self._serialize_locked(room, player.id, now)
+            if owner == "neutral":
+                self._codenames_pass_turn_locked(room, team, "neutral", now)
+                return self._serialize_locked(room, player.id, now)
+            if owner == other:
+                if self._codenames_all_revealed_locked(room, other):
+                    self._finish_codenames_game_locked(
+                        room, other,
+                        f"Команда {CODENAMES_TEAM_LABELS[other]} открыла все свои карточки — победа!",
+                        now,
+                    )
+                else:
+                    self._codenames_pass_turn_locked(room, team, "opponent_card", now)
+                return self._serialize_locked(room, player.id, now)
+            # Своя карточка
+            if self._codenames_all_revealed_locked(room, team):
+                self._finish_codenames_game_locked(
+                    room, team,
+                    f"Команда {CODENAMES_TEAM_LABELS[team]} открыла все свои карточки — победа!",
+                    now,
+                )
+            elif room.codenames_guesses_left <= 0:
+                self._codenames_pass_turn_locked(room, team, "limit", now)
+            else:
+                room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
+    def end_codenames_turn(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
+        """Команда добровольно заканчивает ход (после хотя бы одной открытой карточки)."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "codenames_guess":
+                raise GameError("Сейчас нельзя закончить ход.", 409, "conflict")
+            team = room.codenames_turn_team
+            if team not in CODENAMES_TEAMS:
+                raise GameError("Сейчас нельзя закончить ход.", 409, "conflict")
+            if player.id not in self._codenames_guessers_locked(room, team):
+                raise GameError("Закончить ход могут только оперативники ходящей команды.", 403, "forbidden")
+            if room.codenames_turn_guesses < 1:
+                raise GameError("Сначала нужно открыть хотя бы одну карточку.", 409, "must_guess")
+            self._codenames_pass_turn_locked(room, team, "voluntary", now)
+            return self._serialize_locked(room, player.id, now)
+
     def to_lobby(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
@@ -941,9 +1173,12 @@ class GameStore:
             was_facts = room.phase in FACT_PHASES
             was_whoami = room.phase in WHOAMI_PHASES
             was_croc = room.phase in CROC_PHASES
+            was_quiz = room.phase in QUIZ_PHASES
+            was_codenames = room.phase in CODENAMES_PHASES
             was_spy = (
                 pid == room.spy_id
                 if active and not was_facts and not was_whoami and not was_croc
+                and not was_quiz and not was_codenames
                 else False
             )
             was_participant = pid in room.participants
@@ -969,6 +1204,10 @@ class GameStore:
                 room.participants.remove(pid)
             if pid in room.croc_order:
                 room.croc_order.remove(pid)
+            for cn_team in CODENAMES_TEAMS:
+                if pid in room.codenames_teams.get(cn_team, []):
+                    room.codenames_teams[cn_team].remove(pid)
+            room.quiz_answers.pop(pid, None)
             room.facts.pop(pid, None)
             room.fact_guesses.pop(pid, None)
             for author_guesses in room.fact_guesses.values():
@@ -986,6 +1225,10 @@ class GameStore:
 
             if active and was_croc:
                 self._croc_leave_locked(room, was_croc_explainer, now)
+            elif active and was_codenames:
+                self._codenames_leave_locked(room, pid, now)
+            elif active and was_quiz:
+                self._quiz_leave_locked(room, now)
             elif active and was_whoami:
                 self._whoami_leave_locked(room, pid, now)
             elif active and was_facts:
@@ -1181,6 +1424,24 @@ class GameStore:
         room.croc_draw = []
         room.croc_draw_version = 0
         room.croc_draw_gen = 0
+        room.quiz_questions = []
+        room.quiz_index = 0
+        room.quiz_answers = {}
+        room.quiz_first_correct_id = None
+        room.quiz_timed_out = False
+        room.quiz_winner_id = None
+        room.quiz_log = []
+        room.codenames_teams = {"radiant": [], "dire": []}
+        room.codenames_captains = {"radiant": None, "dire": None}
+        room.codenames_board = []
+        room.codenames_start_team = None
+        room.codenames_turn_team = None
+        room.codenames_clue_word = None
+        room.codenames_clue_number = 0
+        room.codenames_guesses_left = 0
+        room.codenames_turn_guesses = 0
+        room.codenames_winner_team = None
+        room.codenames_log = []
 
     # ------------------------------------------------------------------ #
     #  «Два факта и ложь»: внутренние помощники                           #
@@ -1748,6 +2009,398 @@ class GameStore:
         room.updated_at = now
 
     # ------------------------------------------------------------------ #
+    #  «Дота-квиз»: внутренние помощники                                   #
+    # ------------------------------------------------------------------ #
+
+    def _quiz_question_locked(self, room: Room) -> dict[str, Any] | None:
+        if 0 <= room.quiz_index < len(room.quiz_questions):
+            return room.quiz_questions[room.quiz_index]
+        return None
+
+    @staticmethod
+    def _quiz_category_label(theme: dict[str, Any]) -> str:
+        return QUIZ_CATEGORY_LABELS.get(str(theme.get("category", "")), "Dota 2")
+
+    def _make_quiz_question_locked(self, theme: dict[str, str]) -> dict[str, Any]:
+        """Собирает вопрос: описание темы и 4 варианта (правильный + 3 приманки)."""
+        same = [
+            t for t in self._themes
+            if t["category"] == theme["category"] and t["id"] != theme["id"]
+        ]
+        other = [
+            t for t in self._themes
+            if t["category"] != theme["category"] and t["id"] != theme["id"]
+        ]
+        pool = list(same) + list(other)
+        options = [{"id": theme["id"], "name": theme["name"]}]
+        taken = {theme["id"]}
+        while pool and len(options) < QUIZ_OPTIONS:
+            decoy = self._rng.choice(pool)
+            if decoy["id"] not in taken:
+                taken.add(decoy["id"])
+                options.append({"id": decoy["id"], "name": decoy["name"]})
+            pool = [t for t in pool if t["id"] != decoy["id"]]
+        self._rng.shuffle(options)
+        return {
+            "theme_id": theme["id"],
+            "name": theme["name"],
+            "category": theme["category"],
+            "category_label": self._quiz_category_label(theme),
+            "description": theme["desc"],
+            "options": options,
+            "correct_id": theme["id"],
+        }
+
+    def _pick_quiz_themes_locked(self) -> list[dict[str, str]]:
+        pool = list(self._themes)
+        picked: list[dict[str, str]] = []
+        for _ in range(min(QUIZ_QUESTIONS, len(pool))):
+            theme = self._rng.choice(pool)
+            picked.append(theme)
+            pool = [t for t in pool if t["id"] != theme["id"]]
+        return picked
+
+    @staticmethod
+    def _quiz_participants_locked(room: Room) -> list[str]:
+        return [pid for pid in room.participants if room.player(pid) is not None]
+
+    def _start_quiz_locked(self, room: Room, now: float) -> None:
+        self._clear_round_locked(room)
+        room.round_number += 1
+        room.notice = ""
+        room.participants = [p.id for p in room.players]
+        room.quiz_questions = [
+            self._make_quiz_question_locked(theme) for theme in self._pick_quiz_themes_locked()
+        ]
+        room.quiz_index = 0
+        room.quiz_log = []
+        room.started_at = now
+        room.updated_at = now
+        self._begin_quiz_question_locked(room, now)
+
+    def _begin_quiz_question_locked(self, room: Room, now: float) -> None:
+        if room.quiz_index >= len(room.quiz_questions):
+            self._finish_quiz_game_locked(room, now)
+            return
+        room.quiz_answers = {}
+        room.quiz_first_correct_id = None
+        room.quiz_timed_out = False
+        room.phase = "quiz_question"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _maybe_reveal_quiz_locked(self, room: Room, now: float, timed_out: bool = False) -> None:
+        if room.phase != "quiz_question":
+            return
+        parts = self._quiz_participants_locked(room)
+        if timed_out or not parts or all(pid in room.quiz_answers for pid in parts):
+            self._reveal_quiz_question_locked(room, now, timed_out=timed_out)
+
+    def _build_quiz_result_locked(
+        self, room: Room, question: dict[str, Any], *, timed_out: bool,
+    ) -> dict[str, Any]:
+        """Итог одного вопроса: кто что выбрал, правильный ответ и очки."""
+        parts = self._quiz_participants_locked(room)
+        by_id = {o["id"]: o["name"] for o in question.get("options", [])}
+        correct_id = question["correct_id"]
+        first_id = room.quiz_first_correct_id
+        if first_id not in parts or room.quiz_answers.get(first_id) != correct_id:
+            first_id = None
+        answers: list[dict[str, Any]] = []
+        points: dict[str, int] = {}
+        for pid in parts:
+            chosen = room.quiz_answers.get(pid)
+            if chosen not in by_id:
+                chosen = None
+            correct = chosen == correct_id
+            pts = 0
+            if correct:
+                pts += QUIZ_POINTS_CORRECT
+                if pid == first_id:
+                    pts += QUIZ_POINTS_SPEED
+            if pts:
+                points[pid] = pts
+            answers.append({
+                "player_id": pid,
+                "player_name": self._player_name(room, pid),
+                "option_id": chosen,
+                "option_name": by_id.get(chosen) if chosen else None,
+                "correct": correct,
+                "points": pts,
+            })
+        return {
+            "number": room.quiz_index + 1,
+            "theme_id": question["theme_id"],
+            "theme_name": question["name"],
+            "category_label": question["category_label"],
+            "description": question["description"],
+            "options": [dict(o) for o in question.get("options", [])],
+            "correct_id": correct_id,
+            "correct_name": by_id.get(correct_id, question["name"]),
+            "answers": answers,
+            "points": points,
+            "first_correct_id": first_id,
+            "first_correct_name": self._player_name(room, first_id) if first_id else None,
+            "timed_out": bool(timed_out),
+        }
+
+    def _reveal_quiz_question_locked(self, room: Room, now: float, timed_out: bool = False) -> None:
+        if room.phase != "quiz_question":
+            return
+        question = self._quiz_question_locked(room)
+        if question is None:
+            return
+        entry = self._build_quiz_result_locked(room, question, timed_out=timed_out)
+        room.quiz_log.append(entry)
+        for pid, pts in entry["points"].items():
+            p = room.player(pid)
+            if p is not None and pts:
+                p.score += pts
+                room.round_points[pid] = room.round_points.get(pid, 0) + pts
+        room.quiz_timed_out = bool(timed_out)
+        room.quiz_first_correct_id = entry["first_correct_id"]
+        room.phase = "quiz_reveal"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _finish_quiz_game_locked(self, room: Room, now: float) -> None:
+        room.phase = "result"
+        room.phase_started_at = 0.0
+        parts = self._quiz_participants_locked(room)
+        if not parts:
+            parts = [p.id for p in room.players]
+        game_points = {pid: room.round_points.get(pid, 0) for pid in parts}
+        best = max(game_points.values()) if game_points else 0
+        leaders = [pid for pid in parts if best > 0 and game_points.get(pid, 0) == best]
+        if not leaders:
+            room.quiz_winner_id = None
+            room.winner = "draw"
+            room.result_reason = "Никто не набрал очков — ничья!"
+        elif len(leaders) == 1:
+            room.quiz_winner_id = leaders[0]
+            room.winner = leaders[0]
+            name = self._player_name(room, leaders[0])
+            room.result_reason = f"Победил {name}: {best} {self._plural_points(best)} за игру!"
+        else:
+            room.quiz_winner_id = None
+            room.winner = "draw"
+            names = ", ".join(self._player_name(room, pid) for pid in leaders)
+            room.result_reason = (
+                f"Ничья: {names} — по {best} {self._plural_points_dative(best)} за игру!"
+            )
+        room.updated_at = now
+
+    def _quiz_leave_locked(self, room: Room, now: float) -> None:
+        """Выход игрока во время «Дота-квиза» (игрок уже удалён из комнаты)."""
+        if len(room.players) < MIN_PLAYERS:
+            self._clear_round_locked(room)
+            room.phase = "lobby"
+            room.notice = f"Игра отменена: игроков осталось меньше {MIN_PLAYERS}."
+            room.updated_at = now
+            return
+        if room.phase == "quiz_question":
+            question = self._quiz_question_locked(room)
+            parts = self._quiz_participants_locked(room)
+            if question is not None:
+                first_id = room.quiz_first_correct_id
+                if first_id not in parts or room.quiz_answers.get(first_id) != question["correct_id"]:
+                    # первый верный вышел (или его ответ пропал) — бонус переходит
+                    # следующему верно ответившему в порядке отправки ответов
+                    room.quiz_first_correct_id = next(
+                        (pid for pid in room.quiz_answers
+                         if room.player(pid) is not None
+                         and room.quiz_answers[pid] == question["correct_id"]),
+                        None,
+                    )
+            self._maybe_reveal_quiz_locked(room, now)
+        room.updated_at = now
+
+    # ------------------------------------------------------------------ #
+    #  «Кодовые имена: Dota 2»: внутренние помощники                      #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _codenames_other_team(team: str) -> str:
+        return "dire" if team == "radiant" else "radiant"
+
+    @staticmethod
+    def _norm_codenames_clue_word(raw: Any) -> str:
+        if not isinstance(raw, str):
+            raise GameError("Напиши подсказку одним словом.", 400, "bad_request")
+        parts = raw.split()
+        if len(parts) != 1:
+            raise GameError("Подсказка должна быть ровно из одного слова.", 400, "bad_request")
+        text = parts[0]
+        if len(text) > CODENAMES_CLUE_MAX_LEN:
+            raise GameError(
+                f"Подсказка слишком длинная — максимум {CODENAMES_CLUE_MAX_LEN} символов.",
+                400, "bad_request",
+            )
+        if not any(ch.isalpha() for ch in text):
+            raise GameError("Подсказка должна быть словом, а не набором знаков.", 400, "bad_request")
+        return text
+
+    @staticmethod
+    def _norm_codenames_number(raw: Any) -> int:
+        if isinstance(raw, bool):
+            raise GameError("Число в подсказке должно быть целым.", 400, "bad_request")
+        if isinstance(raw, int):
+            value = raw
+        elif isinstance(raw, str) and raw.strip().isdigit():
+            value = int(raw.strip())
+        else:
+            raise GameError("Число в подсказке должно быть целым.", 400, "bad_request")
+        if not (CODENAMES_MIN_NUMBER <= value <= CODENAMES_MAX_NUMBER):
+            raise GameError(
+                f"Число в подсказке — от {CODENAMES_MIN_NUMBER} до {CODENAMES_MAX_NUMBER}.",
+                400, "bad_request",
+            )
+        return value
+
+    @staticmethod
+    def _norm_codenames_index(raw: Any, size: int) -> int:
+        if isinstance(raw, bool):
+            raise GameError("Неверный номер карточки.", 400, "bad_request")
+        if isinstance(raw, int):
+            value = raw
+        elif isinstance(raw, str) and raw.strip().isdigit():
+            value = int(raw.strip())
+        else:
+            raise GameError("Неверный номер карточки.", 400, "bad_request")
+        if not (0 <= value < size):
+            raise GameError("Такой карточки нет на поле.", 400, "bad_request")
+        return value
+
+    def _codenames_team_of_locked(self, room: Room, player_id: str) -> str | None:
+        for team in CODENAMES_TEAMS:
+            if player_id in room.codenames_teams.get(team, []):
+                return team
+        return None
+
+    def _codenames_team_members_locked(self, room: Room, team: str) -> list[str]:
+        return [pid for pid in room.codenames_teams.get(team, []) if room.player(pid) is not None]
+
+    def _codenames_guessers_locked(self, room: Room, team: str) -> list[str]:
+        """Оперативники команды; если в команде один капитан — он открывает карточки сам."""
+        members = self._codenames_team_members_locked(room, team)
+        captain = room.codenames_captains.get(team)
+        operatives = [pid for pid in members if pid != captain]
+        return operatives if operatives else members
+
+    def _codenames_all_revealed_locked(self, room: Room, team: str) -> bool:
+        own = [c for c in room.codenames_board if c["owner"] == team]
+        return bool(own) and all(c["revealed"] for c in own)
+
+    def _start_codenames_locked(self, room: Room, now: float) -> None:
+        self._clear_round_locked(room)
+        room.round_number += 1
+        room.notice = ""
+        players = list(room.players)
+        room.participants = [p.id for p in players]
+        shuffled = list(players)
+        self._rng.shuffle(shuffled)
+        first_size = (len(shuffled) + 1) // 2
+        teams = {
+            "radiant": [p.id for p in shuffled[:first_size]],
+            "dire": [p.id for p in shuffled[first_size:]],
+        }
+        room.codenames_teams = teams
+        room.codenames_captains = {
+            team: self._rng.choice(teams[team]) for team in CODENAMES_TEAMS
+        }
+        start_team = self._rng.choice(list(CODENAMES_TEAMS))
+        room.codenames_start_team = start_team
+        room.codenames_turn_team = start_team
+        words = list(CODENAMES_WORDS)
+        self._rng.shuffle(words)
+        other = self._codenames_other_team(start_team)
+        owners = (
+            [start_team] * CODENAMES_FIRST_CARDS
+            + [other] * CODENAMES_SECOND_CARDS
+            + ["neutral"] * CODENAMES_NEUTRAL_CARDS
+            + ["assassin"] * CODENAMES_ASSASSIN_CARDS
+        )
+        self._rng.shuffle(owners)
+        room.codenames_board = [
+            {"index": i, "word": words[i], "owner": owners[i], "revealed": False}
+            for i in range(CODENAMES_GRID)
+        ]
+        room.codenames_clue_word = None
+        room.codenames_clue_number = 0
+        room.codenames_guesses_left = 0
+        room.codenames_turn_guesses = 0
+        room.codenames_winner_team = None
+        room.codenames_log = []
+        room.started_at = now
+        room.phase = "codenames_clue"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _codenames_pass_turn_locked(
+        self, room: Room, from_team: str, reason: str, now: float,
+    ) -> None:
+        """Завершает ход команды и передаёт его сопернику (или той же, если соперник пуст)."""
+        if reason:
+            room.codenames_log.append({"type": "turn_end", "team": from_team, "reason": reason})
+        other = self._codenames_other_team(from_team)
+        if self._codenames_team_members_locked(room, other):
+            next_team = other
+        elif self._codenames_team_members_locked(room, from_team):
+            next_team = from_team
+        else:
+            next_team = other
+        room.codenames_turn_team = next_team
+        room.codenames_clue_word = None
+        room.codenames_clue_number = 0
+        room.codenames_guesses_left = 0
+        room.codenames_turn_guesses = 0
+        room.phase = "codenames_clue"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _finish_codenames_game_locked(
+        self, room: Room, winner_team: str, reason: str, now: float,
+    ) -> None:
+        room.phase = "result"
+        room.phase_started_at = 0.0
+        room.winner = winner_team
+        room.codenames_winner_team = winner_team
+        room.result_reason = reason
+        room.round_points = {}
+        for pid in self._codenames_team_members_locked(room, winner_team):
+            player = room.player(pid)
+            if player is None:
+                continue
+            player.score += CODENAMES_POINTS_WIN
+            room.round_points[pid] = room.round_points.get(pid, 0) + CODENAMES_POINTS_WIN
+        room.updated_at = now
+
+    def _codenames_leave_locked(self, room: Room, pid: str, now: float) -> None:
+        """Выход игрока во время партии «Кодовых имён» (игрок уже удалён из комнаты)."""
+        if len(room.players) < MIN_PLAYERS:
+            self._clear_round_locked(room)
+            room.phase = "lobby"
+            room.notice = f"Игра отменена: игроков осталось меньше {MIN_PLAYERS}."
+            room.updated_at = now
+            return
+        live_ids = room.ids()
+        for team in CODENAMES_TEAMS:
+            room.codenames_teams[team] = [
+                x for x in room.codenames_teams.get(team, []) if x != pid and x in live_ids
+            ]
+        if not room.codenames_teams["radiant"] or not room.codenames_teams["dire"]:
+            self._clear_round_locked(room)
+            room.phase = "lobby"
+            room.notice = "Игра отменена: одна из команд осталась без игроков."
+            room.updated_at = now
+            return
+        for team in CODENAMES_TEAMS:
+            members = room.codenames_teams[team]
+            if room.codenames_captains.get(team) not in members:
+                room.codenames_captains[team] = self._rng.choice(members)
+        room.updated_at = now
+
+    # ------------------------------------------------------------------ #
     #  Таймеры и переходы фаз                                             #
     # ------------------------------------------------------------------ #
 
@@ -1789,6 +2442,23 @@ class GameStore:
             if now - room.phase_started_at >= CROC_REVEAL_SECONDS:
                 room.croc_index += 1
                 self._begin_croc_turn_locked(room, now)
+        elif room.phase == "quiz_question":
+            if now - room.phase_started_at >= QUIZ_QUESTION_SECONDS:
+                self._reveal_quiz_question_locked(room, now, timed_out=True)
+        elif room.phase == "quiz_reveal":
+            if now - room.phase_started_at >= QUIZ_REVEAL_SECONDS:
+                room.quiz_index += 1
+                self._begin_quiz_question_locked(room, now)
+        elif room.phase == "codenames_clue":
+            if now - room.phase_started_at >= CODENAMES_CLUE_SECONDS:
+                team = room.codenames_turn_team
+                if team in CODENAMES_TEAMS:
+                    self._codenames_pass_turn_locked(room, team, "clue_timeout", now)
+        elif room.phase == "codenames_guess":
+            if now - room.phase_started_at >= CODENAMES_GUESS_SECONDS:
+                team = room.codenames_turn_team
+                if team in CODENAMES_TEAMS:
+                    self._codenames_pass_turn_locked(room, team, "guess_timeout", now)
 
     def _begin_voting_locked(self, room: Room, now: float) -> None:
         room.phase = "voting"
@@ -1900,6 +2570,76 @@ class GameStore:
                 room.round_points[p.id] = pts
         room.updated_at = now
 
+    def _fill_codenames_locked(
+        self, room: Room, out: dict[str, Any], you: dict[str, Any],
+        viewer: Player | None, *, reveal_key: bool,
+    ) -> None:
+        """Публичная часть «Кодовых имён»: ключ поля виден капитанам (и всем в итогах)."""
+        live = {p.id: p for p in room.players}
+        teams_pub: dict[str, list[dict[str, Any]]] = {}
+        for team in CODENAMES_TEAMS:
+            members: list[dict[str, Any]] = []
+            for pid in room.codenames_teams.get(team, []):
+                p = live.get(pid)
+                if p is None:
+                    continue
+                members.append({
+                    "id": p.id,
+                    "name": p.name,
+                    "is_captain": room.codenames_captains.get(team) == p.id,
+                })
+            teams_pub[team] = members
+        out["codenames_teams"] = teams_pub
+        captains_pub: dict[str, dict[str, str] | None] = {}
+        for team in CODENAMES_TEAMS:
+            cid = room.codenames_captains.get(team)
+            p = live.get(cid) if cid else None
+            captains_pub[team] = {"id": p.id, "name": p.name} if p else None
+        out["codenames_captains"] = captains_pub
+        out["codenames_start_team"] = room.codenames_start_team
+        out["codenames_turn_team"] = room.codenames_turn_team
+        out["codenames_clue_word"] = room.codenames_clue_word
+        out["codenames_clue_number"] = room.codenames_clue_number
+        out["codenames_guesses_left"] = room.codenames_guesses_left
+        out["codenames_turn_guesses"] = room.codenames_turn_guesses
+        out["codenames_winner_team"] = room.codenames_winner_team
+        out["codenames_log"] = [dict(entry) for entry in room.codenames_log]
+        board_pub: list[dict[str, Any]] = []
+        for card in room.codenames_board:
+            show_owner = bool(card["revealed"]) or reveal_key
+            board_pub.append({
+                "index": card["index"],
+                "word": card["word"],
+                "revealed": bool(card["revealed"]),
+                "owner": card["owner"] if show_owner else None,
+            })
+        out["codenames_board"] = board_pub
+        out["codenames_remaining"] = {
+            team: sum(
+                1 for c in room.codenames_board if c["owner"] == team and not c["revealed"]
+            )
+            for team in CODENAMES_TEAMS
+        }
+        if viewer:
+            team_of = self._codenames_team_of_locked(room, viewer.id)
+            is_captain = bool(team_of and room.codenames_captains.get(team_of) == viewer.id)
+            can_clue = bool(
+                is_captain and team_of == room.codenames_turn_team
+                and room.phase == "codenames_clue"
+            )
+            can_guess = bool(
+                team_of is not None and team_of == room.codenames_turn_team
+                and room.phase == "codenames_guess"
+                and viewer.id in self._codenames_guessers_locked(room, team_of)
+            )
+            you["codenames_team"] = team_of
+            you["codenames_is_captain"] = is_captain
+            you["codenames_can_clue"] = can_clue
+            you["codenames_can_guess"] = can_guess
+            you["codenames_can_end_turn"] = bool(
+                can_guess and room.codenames_turn_guesses >= 1
+            )
+
     # ------------------------------------------------------------------ #
     #  Сериализация для клиента                                           #
     # ------------------------------------------------------------------ #
@@ -1937,6 +2677,14 @@ class GameStore:
             remaining_ms = int(max(0.0, CROC_CLUE_SECONDS - (now - room.phase_started_at)) * 1000)
         elif phase == "croc_reveal":
             remaining_ms = int(max(0.0, CROC_REVEAL_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "quiz_question":
+            remaining_ms = int(max(0.0, QUIZ_QUESTION_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "quiz_reveal":
+            remaining_ms = int(max(0.0, QUIZ_REVEAL_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "codenames_clue":
+            remaining_ms = int(max(0.0, CODENAMES_CLUE_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "codenames_guess":
+            remaining_ms = int(max(0.0, CODENAMES_GUESS_SECONDS - (now - room.phase_started_at)) * 1000)
 
         out: dict[str, Any] = {
             "code": room.code,
@@ -2038,7 +2786,53 @@ class GameStore:
                 "draw_max_points": CROC_DRAW_MAX_POINTS,
                 "draw_max_points_per_request": CROC_DRAW_MAX_POINTS_PER_REQUEST,
             },
-            "themes_left": len(self._available_themes_locked()),
+            "quiz_total": 0,
+            "quiz_number": 0,
+            "quiz_category": None,
+            "quiz_category_label": None,
+            "quiz_description": None,
+            "quiz_options": [],
+            "quiz_answered_ids": [],
+            "quiz_answered_count": 0,
+            "quiz_participants_total": 0,
+            "quiz_correct_id": None,
+            "quiz_correct_name": None,
+            "quiz_answers": [],
+            "quiz_first_correct_id": None,
+            "quiz_first_correct_name": None,
+            "quiz_timed_out": False,
+            "quiz_turn_points": [],
+            "quiz_winner_id": None,
+            "quiz_summary": [],
+            "quiz_constraints": {
+                "questions": QUIZ_QUESTIONS, "question_seconds": QUIZ_QUESTION_SECONDS,
+                "reveal_seconds": QUIZ_REVEAL_SECONDS, "options": QUIZ_OPTIONS,
+                "points_correct": QUIZ_POINTS_CORRECT, "points_speed": QUIZ_POINTS_SPEED,
+            },
+            "codenames_teams": {"radiant": [], "dire": []},
+            "codenames_captains": {"radiant": None, "dire": None},
+            "codenames_start_team": None,
+            "codenames_turn_team": None,
+            "codenames_board": [],
+            "codenames_clue_word": None,
+            "codenames_clue_number": 0,
+            "codenames_guesses_left": 0,
+            "codenames_turn_guesses": 0,
+            "codenames_remaining": {"radiant": 0, "dire": 0},
+            "codenames_winner_team": None,
+            "codenames_log": [],
+            "codenames_constraints": {
+                "grid": CODENAMES_GRID, "size": CODENAMES_SIZE,
+                "cards_first": CODENAMES_FIRST_CARDS, "cards_second": CODENAMES_SECOND_CARDS,
+                "cards_neutral": CODENAMES_NEUTRAL_CARDS,
+                "cards_assassin": CODENAMES_ASSASSIN_CARDS,
+                "clue_seconds": CODENAMES_CLUE_SECONDS,
+                "guess_seconds": CODENAMES_GUESS_SECONDS,
+                "clue_max_len": CODENAMES_CLUE_MAX_LEN,
+                "number_min": CODENAMES_MIN_NUMBER, "number_max": CODENAMES_MAX_NUMBER,
+                "points_win": CODENAMES_POINTS_WIN,
+            },
+            "themes_left": len(self._available_themes_locked(room)),
             "themes_total": len(self._themes),
         }
         you: dict[str, Any] = {
@@ -2057,6 +2851,12 @@ class GameStore:
             "whoami_vote": None,
             "is_croc_explainer": None,
             "croc_word": None,
+            "quiz_answer": None,
+            "codenames_team": None,
+            "codenames_is_captain": False,
+            "codenames_can_clue": False,
+            "codenames_can_guess": False,
+            "codenames_can_end_turn": False,
         }
 
         if phase == "playing":
@@ -2185,6 +2985,45 @@ class GameStore:
                 out["croc_guessed_by_name"] = room.croc_guessed_by_name
                 out["croc_timed_out"] = room.croc_timed_out
                 out["croc_skipped"] = room.croc_skipped
+        elif phase in ("quiz_question", "quiz_reveal"):
+            question = self._quiz_question_locked(room)
+            if question is not None:
+                parts = self._quiz_participants_locked(room)
+                options_pub = [{"id": o["id"], "name": o["name"]} for o in question["options"]]
+                out["quiz_total"] = len(room.quiz_questions)
+                out["quiz_number"] = room.quiz_index + 1
+                out["quiz_category"] = question["category"]
+                out["quiz_category_label"] = question["category_label"]
+                out["quiz_description"] = question["description"]
+                out["quiz_options"] = options_pub
+                out["quiz_participants_total"] = len(parts)
+                out["quiz_answered_ids"] = [pid for pid in parts if pid in room.quiz_answers]
+                out["quiz_answered_count"] = len(out["quiz_answered_ids"])
+                if viewer and viewer.id in room.quiz_answers:
+                    you["quiz_answer"] = room.quiz_answers[viewer.id]
+                if phase == "quiz_reveal":
+                    entry = room.quiz_log[-1] if room.quiz_log else self._build_quiz_result_locked(
+                        room, question, timed_out=bool(room.quiz_timed_out),
+                    )
+                    out["quiz_correct_id"] = entry["correct_id"]
+                    out["quiz_correct_name"] = entry["correct_name"]
+                    out["quiz_answers"] = [dict(a) for a in entry["answers"]]
+                    out["quiz_first_correct_id"] = entry["first_correct_id"]
+                    out["quiz_first_correct_name"] = entry["first_correct_name"]
+                    out["quiz_timed_out"] = bool(entry["timed_out"])
+                    out["quiz_turn_points"] = [
+                        {"id": pid, "points": pts}
+                        for pid, pts in entry["points"].items() if pts
+                    ]
+        elif phase in ("codenames_clue", "codenames_guess"):
+            viewer_is_captain = bool(
+                viewer and any(
+                    room.codenames_captains.get(team) == viewer.id for team in CODENAMES_TEAMS
+                )
+            )
+            self._fill_codenames_locked(
+                room, out, you, viewer, reveal_key=viewer_is_captain,
+            )
 
         # Роль и тема — только для себя и только пока раунд не раскрыт.
         if phase in ("playing", "voting", "spy_guess", "judging") and viewer:
@@ -2258,6 +3097,44 @@ class GameStore:
                 ]
                 summary.append(item)
             out["croc_summary"] = summary
+            out["round_points"] = [
+                {"id": p.id, "points": room.round_points[p.id]}
+                for p in room.players if room.round_points.get(p.id)
+            ]
+        elif phase == "result" and room.mode == "quiz":
+            out["winner"] = room.winner
+            out["result_reason"] = room.result_reason
+            out["quiz_winner_id"] = room.quiz_winner_id
+            out["quiz_total"] = len(room.quiz_questions)
+            out["quiz_summary"] = [
+                {
+                    "number": entry["number"],
+                    "theme_id": entry["theme_id"],
+                    "theme_name": entry["theme_name"],
+                    "category_label": entry["category_label"],
+                    "description": entry["description"],
+                    "correct_id": entry["correct_id"],
+                    "correct_name": entry["correct_name"],
+                    "answers": [dict(a) for a in entry["answers"]],
+                    "points": [
+                        {"id": pid, "points": pts}
+                        for pid, pts in entry["points"].items() if pts
+                    ],
+                    "first_correct_id": entry["first_correct_id"],
+                    "first_correct_name": entry["first_correct_name"],
+                    "timed_out": bool(entry["timed_out"]),
+                }
+                for entry in room.quiz_log
+            ]
+            out["round_points"] = [
+                {"id": p.id, "points": room.round_points[p.id]}
+                for p in room.players if room.round_points.get(p.id)
+            ]
+        elif phase == "result" and room.mode == "codenames":
+            out["winner"] = room.winner
+            out["result_reason"] = room.result_reason
+            out["codenames_winner_team"] = room.codenames_winner_team
+            self._fill_codenames_locked(room, out, you, viewer, reveal_key=True)
             out["round_points"] = [
                 {"id": p.id, "points": room.round_points[p.id]}
                 for p in room.players if room.round_points.get(p.id)

@@ -91,7 +91,7 @@ class StaticAndHeadersTests(ApiTestBase):
         status, headers, payload = self.call("GET", "/")
         self.assertEqual(status, 200)
         html = payload.decode("utf-8")
-        self.assertIn("Кто шпион? · Два факта и ложь · Кто я? · Dota-крокодил — Dota 2 edition", html)
+        self.assertIn("Кто шпион? · Два факта и ложь · Кто я? · Dota-крокодил · Дота-квиз · Кодовые имена — Dota 2 edition", html)
         self.assertIn("/static/style.css", html)
         self.assertIn("/static/app.js", html)
         self.assertIn('id="modal"', html)
@@ -160,10 +160,10 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertEqual(data["version"], VERSION)
         self.assertEqual(data["port"], self.port)
         self.assertIsInstance(data["lan_urls"], list)
-        self.assertEqual([m["id"] for m in data["modes"]], ["spy", "facts", "whoami", "croc"])
+        self.assertEqual([m["id"] for m in data["modes"]], ["spy", "facts", "whoami", "croc", "quiz", "codenames"])
         self.assertEqual(
             [m["label"] for m in data["modes"]],
-            ["Кто шпион?", "Два факта и ложь", "Кто я?", "Dota-крокодил"],
+            ["Кто шпион?", "Два факта и ложь", "Кто я?", "Dota-крокодил", "Дота-квиз", "Кодовые имена"],
         )
         self.assertNotIn("locations", data)
         # публичного списка тем нет: только счётчики
@@ -206,6 +206,13 @@ class StaticAndHeadersTests(ApiTestBase):
             "renderCrocClue", "renderCrocReveal", "renderCrocResult",
             "Dota-крокодил", "croc-feed", "croc-word-card", "croc-board",
             "syncCrocBoard", "paintCrocBoard", "crocPending",
+            "/api/quiz-answer", "/api/quiz-next", 'data-action="quiz-answer"',
+            "renderQuizQuestion", "renderQuizReveal", "renderQuizResult", "Дота-квиз",
+            "/api/codenames-clue", "/api/codenames-guess", "/api/codenames-end-turn",
+            'data-action="codenames-clue"', 'data-action="codenames-guess"',
+            'data-action="codenames-end-turn"', "renderCodenamesClue",
+            "renderCodenamesGuess", "renderCodenamesResult", "Кодовые имена", "cn-board",
+            "/api/to-lobby", 'data-action="to-lobby"',
         ):
             self.assertIn(marker, js, marker)
         self.assertIsNone(re.search(r"info\.themes(?!_)", js))
@@ -1823,6 +1830,408 @@ class PortEnvTests(unittest.TestCase):
         with mock.patch.object(server, "run_server") as run:
             self.assertEqual(server.main(["--port", "9001"]), 0)
         run.assert_called_once_with(host="0.0.0.0", port=9001, open_browser=True, verbose=False)
+
+
+class QuizHttpTests(ApiTestBase):
+    def _room(self, count: int = 3):
+        host = self.create("QuizHost")
+        code = host["code"]
+        players = [host]
+        for i in range(1, count):
+            players.append(self.join(code, f"Quiz{i}"))
+        return code, players
+
+    def _start(self, count: int = 3):
+        code, players = self._room(count)
+        status, data = self.post("/api/mode", players[0], mode="quiz")
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/start", players[0])
+        self.assertEqual(status, 200, data)
+        return code, players, data["state"]
+
+    def _q(self, code: str):
+        room = self.store._rooms[code]
+        return room.quiz_questions[room.quiz_index]
+
+    def test_quiz_routes_permissions_and_conflicts(self) -> None:
+        code, players = self._room(3)
+        host, guest = players[0], players[1]
+        # до старта маршруты квиза недоступны
+        for path, extra, exp in (
+            ("/api/quiz-answer", {"option_id": "x"}, (409, "conflict")),
+            ("/api/quiz-next", {}, (403, "forbidden")),
+        ):
+            status, data = self.post(path, guest, **extra)
+            self.assertEqual((status, data.get("code")), exp, path)
+        for path, extra in (("/api/quiz-answer", {"option_id": "x"}), ("/api/quiz-next", {})):
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        status, data = self.post("/api/mode", guest, mode="quiz")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        for bad in ("", "QUIZ", "quiz2", None, 5, ["quiz"]):
+            status, data = self.post("/api/mode", host, mode=bad)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), repr(bad))
+        status, data = self.post("/api/mode", host, mode="quiz")
+        self.assertEqual(status, 200, data)
+        self.assertEqual((data["state"]["mode"], data["state"]["mode_label"]), ("quiz", "Дота-квиз"))
+        status, data = self.post("/api/start", guest)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        # в лобби отвечать и листать нельзя
+        for path, extra in (("/api/quiz-answer", {"option_id": "x"}), ("/api/quiz-next", {})):
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+
+    def test_quiz_flow_over_http(self) -> None:
+        code, players, st = self._start(3)
+        host, a, b = players
+        self.assertEqual(st["phase"], "quiz_question")
+        self.assertEqual((st["quiz_total"], st["quiz_number"]), (5, 1))
+        for bad in (None, 5, [], {}, "no-such-option"):
+            status, data = self.post("/api/quiz-answer", host, option_id=bad)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), repr(bad))
+        # поздний игрок не войдёт
+        status, data = self.json_call("POST", "/api/join", {"room": code, "name": "Late"})
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        q = self._q(code)
+        correct = q["correct_id"]
+        wrong = next(o["id"] for o in q["options"] if o["id"] != correct)
+        status, data = self.post("/api/quiz-answer", host, option_id=correct)
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/quiz-answer", a, option_id=correct)
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/quiz-answer", host, option_id=wrong)
+        self.assertEqual((status, data.get("code")), (409, "already_answered"))
+        status, data = self.post("/api/quiz-answer", b, option_id=wrong)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "quiz_reveal")
+        self.assertEqual(st["quiz_correct_id"], correct)
+        self.assertEqual(st["quiz_first_correct_id"], host["player_id"])
+        answers = {x["player_id"]: x for x in st["quiz_answers"]}
+        self.assertEqual(answers[host["player_id"]]["points"], 3)
+        self.assertEqual(answers[a["player_id"]]["points"], 2)
+        self.assertEqual(answers[b["player_id"]]["points"], 0)
+        # в разгадке отвечать нельзя, только хост открывает следующий вопрос
+        status, data = self.post("/api/quiz-answer", host, option_id=correct)
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        status, data = self.post("/api/quiz-next", a)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        for number in range(2, 6):
+            status, data = self.post("/api/quiz-next", host)
+            self.assertEqual(status, 200, data)
+            st = data["state"]
+            self.assertEqual((st["phase"], st["quiz_number"]), ("quiz_question", number))
+            q = self._q(code)
+            wrong = next(o["id"] for o in q["options"] if o["id"] != q["correct_id"])
+            for p in players:
+                status, data = self.post("/api/quiz-answer", p, option_id=wrong)
+                self.assertEqual(status, 200, data)
+            st = data["state"]
+            self.assertEqual(st["phase"], "quiz_reveal")
+            self.assertFalse(st["quiz_timed_out"])
+        # после пятого вопроса хост завершает игру
+        status, data = self.post("/api/quiz-next", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], host["player_id"])
+        self.assertEqual(st["quiz_winner_id"], host["player_id"])
+        self.assertEqual(len(st["quiz_summary"]), 5)
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores, {host["player_id"]: 3, a["player_id"]: 2, b["player_id"]: 0})
+        # в итогах маршруты квиза закрыты
+        for path, extra in (("/api/quiz-answer", {"option_id": "x"}), ("/api/quiz-next", {})):
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        # только хост возвращает в лобби; очки сохраняются; можно сменить игру
+        status, data = self.post("/api/to-lobby", a)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/to-lobby", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["mode"]), ("lobby", "quiz"))
+        self.assertEqual(st["quiz_summary"], [])
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, scores)
+        status, data = self.post("/api/mode", host, mode="spy")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["mode_label"], "Кто шпион?")
+
+
+class CodenamesHttpTests(ApiTestBase):
+    def _room(self, count: int = 5):
+        host = self.create("CnHost")
+        code = host["code"]
+        players = [host]
+        for i in range(1, count):
+            players.append(self.join(code, f"Cn{i}"))
+        return code, players
+
+    def _start(self, count: int = 5):
+        code, players = self._room(count)
+        status, data = self.post("/api/mode", players[0], mode="codenames")
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/start", players[0])
+        self.assertEqual(status, 200, data)
+        return code, players, data["state"]
+
+    def _state(self, p: dict) -> dict:
+        status, data = self.get_state(p)
+        self.assertEqual(status, 200, data)
+        return data["state"]
+
+    def _turn(self, st: dict, players: list[dict], by_id: dict, counts: dict):
+        """Ходит текущая команда: капитан даёт подсказку, отгадывающий открывает карточку."""
+        team = st["codenames_turn_team"]
+        cap_id = st["codenames_captains"][team]["id"]
+        cap = by_id[cap_id]
+        team_members = st["codenames_teams"][team]
+        guesser_id = next(m["id"] for m in team_members if m["id"] != cap_id)
+        return cap, by_id[guesser_id], team
+
+    def test_codenames_start_privacy_and_validation(self) -> None:
+        code, players = self._room(5)
+        host, guest = players[0], players[1]
+        bad_requests = (
+            ("/api/codenames-clue", {"word": "Ъыф", "number": 2}),
+            ("/api/codenames-guess", {"index": 0}),
+            ("/api/codenames-end-turn", {}),
+        )
+        for path, extra in bad_requests:
+            status, data = self.post(path, guest, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        status, data = self.post("/api/mode", guest, mode="codenames")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/mode", host, mode="codenames")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["mode_label"], "Кодовые имена")
+        status, data = self.post("/api/start", guest)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], len(st["codenames_board"])), ("codenames_clue", 25))
+        self.assertEqual(len({c["word"] for c in st["codenames_board"]}), 25)
+        # поздний игрок не войдёт
+        status, data = self.json_call("POST", "/api/join", {"room": code, "name": "Late"})
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+        by_id = {p["player_id"]: p for p in players}
+        captains = {t: st["codenames_captains"][t]["id"] for t in ("radiant", "dire")}
+        # капитаны видят ключ, оперативники — нет
+        for team, cid in captains.items():
+            cap_state = self._state(by_id[cid])
+            self.assertTrue(cap_state["you"]["codenames_is_captain"])
+            self.assertEqual(cap_state["you"]["codenames_team"], team)
+            self.assertTrue(all(c["owner"] is not None for c in cap_state["codenames_board"]))
+        for p in players:
+            if p["player_id"] in captains.values():
+                continue
+            op_state = self._state(p)
+            self.assertFalse(op_state["you"]["codenames_is_captain"])
+            self.assertIn(op_state["you"]["codenames_team"], ("radiant", "dire"))
+            self.assertTrue(all(c["owner"] is None for c in op_state["codenames_board"]))
+        # проверка подсказки: права, запрет слов с поля и однокоренных, число 1..9
+        turn_team = st["codenames_turn_team"]
+        other_team = "radiant" if turn_team == "dire" else "dire"
+        cap = by_id[captains[turn_team]]
+        other_cap = by_id[captains[other_team]]
+        op = next(p for p in players if p["player_id"] not in captains.values())
+        for p in (other_cap, op):
+            status, data = self.post("/api/codenames-clue", p, word="Ъыф", number=2)
+            self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        board_words = [c["word"] for c in self._state(cap)["codenames_board"]]
+        board_word = board_words[0]
+        from codenames import clue_matches_word, clue_violates_board
+        derived = next(
+            (board_word + s for s in ("ик", "а", "ы", "ный") if clue_matches_word(board_word, board_word + s)),
+            None,
+        )
+        if derived is not None:
+            self.assertTrue(clue_violates_board(derived, board_words))
+            status, data = self.post("/api/codenames-clue", cap, word=derived, number=2)
+            self.assertEqual((status, data.get("code")), (400, "clue_violates"), derived)
+        for word, number in (
+            (board_word, 2), ("Два слова", 2), ("", 2), ("   ", 2),
+            ("Ъыф", 0), ("Ъыф", 10), ("Ъыф", "abc"), ("Ъыф", True), (None, 2),
+        ):
+            status, data = self.post("/api/codenames-clue", cap, word=word, number=number)
+            expected = (400, "clue_violates") if word == board_word else (400, "bad_request")
+            self.assertEqual((status, data.get("code")), expected, (word, number))
+        # всё ещё фаза подсказки, лог пуст
+        st = self._state(cap)
+        self.assertEqual((st["phase"], st["codenames_log"]), ("codenames_clue", []))
+        status, data = self.post("/api/codenames-clue", cap, word="Ъыф", number=2)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["codenames_guesses_left"]), ("codenames_guess", 3))
+        self.assertEqual(st["codenames_log"][-1]["type"], "clue")
+        self.assertEqual(st["codenames_log"][-1]["captain_id"], cap["player_id"])
+
+    def test_codenames_win_by_own_cards_and_to_lobby(self) -> None:
+        code, players, st = self._start(5)
+        by_id = {p["player_id"]: p for p in players}
+        team = st["codenames_turn_team"]
+        cap_id = st["codenames_captains"][team]["id"]
+        cap = by_id[cap_id]
+        status, data = self.post("/api/codenames-clue", cap, word="Ъыф", number=9)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["codenames_guesses_left"]), ("codenames_guess", 10))
+        cap_state = self._state(cap)
+        guesser_id = next(m["id"] for m in cap_state["codenames_teams"][team] if m["id"] != cap_id)
+        guesser = by_id[guesser_id]
+        self.assertTrue(self._state(guesser)["you"]["codenames_can_guess"])
+        self.assertFalse(self._state(cap)["you"]["codenames_can_guess"])
+        # капитан и игрок другой команды открывать не могут
+        other_id = next(p["player_id"] for p in players if p["player_id"] not in {m["id"] for m in cap_state["codenames_teams"][team]})
+        for p in (cap, by_id[other_id]):
+            status, data = self.post("/api/codenames-guess", p, index=0)
+            self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        # нельзя закончить ход без открытой карточки и открыть несуществующую
+        status, data = self.post("/api/codenames-end-turn", guesser)
+        self.assertEqual((status, data.get("code")), (409, "must_guess"))
+        for bad in (-1, 25, 100, 1.5, True, None, "abc"):
+            status, data = self.post("/api/codenames-guess", guesser, index=bad)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), repr(bad))
+        own_cards = [c["index"] for c in cap_state["codenames_board"] if c["owner"] == team]
+        self.assertEqual(len(own_cards), 9)
+        # открываем все 9 своих карточек за ход (лимит 10)
+        for step, idx in enumerate(own_cards, start=1):
+            status, data = self.post("/api/codenames-guess", guesser, index=idx)
+            self.assertEqual(status, 200, data)
+            st = data["state"]
+            if step < len(own_cards):
+                self.assertEqual(st["phase"], "codenames_guess")
+                self.assertEqual(st["codenames_turn_guesses"], step)
+                self.assertEqual(st["codenames_guesses_left"], 10 - step)
+                self.assertTrue(st["you"]["codenames_can_end_turn"])
+            # открытая карточка видна всем, включая оперативников
+            if step == 1:
+                self.assertTrue(self._state(guesser)["you"]["codenames_can_end_turn"])
+                op_state = self._state(guesser)
+                revealed = [c for c in op_state["codenames_board"] if c["revealed"]]
+                self.assertEqual(len(revealed), 1)
+                self.assertEqual(revealed[0]["owner"], team)
+                self.assertTrue(all(c["owner"] is None for c in op_state["codenames_board"] if not c["revealed"]))
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], team)
+        self.assertEqual(st["codenames_winner_team"], team)
+        self.assertIn("все свои карточки", st["result_reason"])
+        self.assertEqual(st["codenames_remaining"][team], 0)
+        self.assertEqual(st["codenames_remaining"][other_team_id(team)], 8)
+        # в итогах ключ открыт всем, очки +3 победителям
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        for p in players:
+            sr = self._state(p)
+            self.assertTrue(all(c["owner"] is not None for c in sr["codenames_board"]))
+            self.assertFalse(sr["you"]["codenames_can_guess"])
+            self.assertFalse(sr["you"]["codenames_can_clue"])
+        winners = {m["id"] for m in st["codenames_teams"][team]}
+        for pid, score in scores.items():
+            self.assertEqual(score, 3 if pid in winners else 0)
+        # в итогах жесты недоступны; только хост возвращает в лобби
+        for path, extra in bad_requests_for_result():
+            status, data = self.post(path, guesser, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        status, data = self.post("/api/to-lobby", guesser)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/to-lobby", players[0])
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["mode"]), ("lobby", "codenames"))
+        self.assertEqual(st["codenames_board"], [])
+        self.assertEqual(st["codenames_log"], [])
+        self.assertEqual(st["codenames_teams"], {"radiant": [], "dire": []})
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, scores)
+
+    def test_codenames_neutral_opponent_end_turn_and_assassin_over_http(self) -> None:
+        code, players, st = self._start(5)
+        by_id = {p["player_id"]: p for p in players}
+        # ход 1 (команда A): подсказка 1 → лимит 2; нейтральная карточка сразу передаёт ход
+        team_a = st["codenames_turn_team"]
+        team_b = other_team_id(team_a)
+        cap_a, guess_a, _ = self._turn(st, players, by_id, None)
+        status, data = self.post("/api/codenames-clue", cap_a, word="Ъыф", number=1)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["codenames_guesses_left"], 2)
+        key_a = self._state(cap_a)["codenames_board"]
+        neutral = next(c["index"] for c in key_a if c["owner"] == "neutral")
+        status, data = self.post("/api/codenames-guess", guess_a, index=neutral)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["codenames_turn_team"], team_b)
+        self.assertEqual(st["codenames_log"][-1]["reason"], "neutral")
+        self.assertTrue(st["codenames_board"][neutral]["revealed"])
+        self.assertEqual(st["codenames_board"][neutral]["owner"], "neutral")
+        # повторно открыть ту же карточку нельзя (в новой подсказке)
+        cap_b, guess_b, _ = self._turn(st, players, by_id, None)
+        key_b = self._state(cap_b)["codenames_board"]
+        # ход 2 (команда B): своя карточка, затем добровольно завершает ход
+        status, data = self.post("/api/codenames-clue", cap_b, word="Ъыф", number=9)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        own_b = next(c["index"] for c in key_b if c["owner"] == team_b)
+        status, data = self.post("/api/codenames-guess", guess_b, index=own_b)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["codenames_turn_team"]), ("codenames_guess", team_b))
+        self.assertEqual((st["codenames_turn_guesses"], st["codenames_guesses_left"]), (1, 9))
+        status, data = self.post("/api/codenames-guess", guess_b, index=own_b)
+        self.assertEqual((status, data.get("code")), (409, "card_revealed"))
+        # капитан B завершить ход не может, только отгадывающий
+        status, data = self.post("/api/codenames-end-turn", cap_b)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/codenames-end-turn", guess_b)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["codenames_turn_team"]), ("codenames_clue", team_a))
+        self.assertEqual(st["codenames_log"][-1]["reason"], "voluntary")
+        # ход 3 (команда A): открывает карточку соперника — она засчитывается B, ход сразу к B
+        remaining_b_before = st["codenames_remaining"][team_b]
+        cap_a, guess_a, _ = self._turn(st, players, by_id, None)
+        status, data = self.post("/api/codenames-clue", cap_a, word="Ъыф", number=1)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        key_a = self._state(cap_a)["codenames_board"]
+        opp_card = next(c["index"] for c in key_a if c["owner"] == team_b and not c["revealed"])
+        status, data = self.post("/api/codenames-guess", guess_a, index=opp_card)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["codenames_turn_team"]), ("codenames_clue", team_b))
+        self.assertEqual(st["codenames_remaining"][team_b], remaining_b_before - 1)
+        self.assertEqual(st["codenames_log"][-1]["reason"], "opponent_card")
+        self.assertEqual(st["codenames_board"][opp_card]["owner"], team_b)
+        # ход 4 (команда B): открывает Убийцу — команда B проигрывает, побеждает A
+        cap_b, guess_b, _ = self._turn(st, players, by_id, None)
+        status, data = self.post("/api/codenames-clue", cap_b, word="Ъыф", number=1)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        key_b = self._state(cap_b)["codenames_board"]
+        assassin = next(c["index"] for c in key_b if c["owner"] == "assassin")
+        status, data = self.post("/api/codenames-guess", guess_b, index=assassin)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], team_a)
+        self.assertEqual(st["codenames_winner_team"], team_a)
+        self.assertIn("Убийцу", st["result_reason"])
+        winners = {m["id"] for m in st["codenames_teams"][team_a]}
+        for p in st["players"]:
+            self.assertEqual(p["score"], 3 if p["id"] in winners else 0)
+        self.assertTrue(all(c["owner"] is not None for c in st["codenames_board"]))
+
+
+def other_team_id(team: str) -> str:
+    return "radiant" if team == "dire" else "dire"
+
+
+def bad_requests_for_result():
+    return (
+        ("/api/codenames-clue", {"word": "Ъыф", "number": 2}),
+        ("/api/codenames-guess", {"index": 0}),
+        ("/api/codenames-end-turn", {}),
+    )
 
 
 def store_scores(store: GameStore, code: str) -> dict[str, int]:

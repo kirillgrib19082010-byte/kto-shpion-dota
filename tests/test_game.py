@@ -18,6 +18,16 @@ if ROOT not in sys.path:
 from collections import Counter  # noqa: E402
 
 from game import (  # noqa: E402
+    CODENAMES_ASSASSIN_CARDS,
+    CODENAMES_CLUE_MAX_LEN,
+    CODENAMES_CLUE_SECONDS,
+    CODENAMES_FIRST_CARDS,
+    CODENAMES_GRID,
+    CODENAMES_GUESS_SECONDS,
+    CODENAMES_MAX_NUMBER,
+    CODENAMES_NEUTRAL_CARDS,
+    CODENAMES_POINTS_WIN,
+    CODENAMES_SECOND_CARDS,
     CROC_CLUE_MAX_LEN,
     CROC_CLUE_SECONDS,
     CROC_DRAW_COLORS,
@@ -43,6 +53,12 @@ from game import (  # noqa: E402
     MIN_PLAYERS,
     MODES,
     NAME_MAX,
+    QUIZ_OPTIONS,
+    QUIZ_POINTS_CORRECT,
+    QUIZ_POINTS_SPEED,
+    QUIZ_QUESTION_SECONDS,
+    QUIZ_QUESTIONS,
+    QUIZ_REVEAL_SECONDS,
     ROUND_CHOICES,
     SPY_FIRST_SPEAKER_WEIGHT,
     USED_THEMES_ENV,
@@ -70,6 +86,12 @@ from crocodile import (  # noqa: E402
     is_correct_guess,
     normalize_answer,
     public_word,
+)
+
+from codenames import (  # noqa: E402
+    CODENAMES_WORDS,
+    clue_matches_word,
+    clue_violates_board,
 )
 
 
@@ -320,7 +342,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(room.theme["id"], TEST_THEMES[0]["id"])
         self.assertEqual(room.spy_id, players[-1]["id"])
         self.assertIn(room.theme["id"], store.used_theme_ids())
-        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 1)
+        self.assertEqual(store.themes_left(room), len(TEST_THEMES) - 1)
 
         for p in players:
             st = store.get_state(code, p["id"], p["token"])
@@ -1022,7 +1044,7 @@ class LeaveTests(unittest.TestCase):
         store.start_round(code, players[0]["id"], players[0]["token"])
         room = store._rooms[code]
         used_theme = room.theme["id"]
-        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 1)
+        self.assertEqual(store.themes_left(room), len(TEST_THEMES) - 1)
         leaver = next(p for p in players if p["id"] != room.spy_id)  # уходит мирный
         res = store.leave_room(code, leaver["id"], leaver["token"])
         self.assertEqual(res["closed"], False)
@@ -1034,8 +1056,8 @@ class LeaveTests(unittest.TestCase):
         self.assertIsNone(st["theme"])
         self.assertEqual(len(st["players"]), 2)
         self.assertEqual([p["score"] for p in st["players"]], [0, 0])
-        # тема уже выпала — обратно в колоду не возвращается
-        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 1)
+        # тема уже выпала в этой комнате — обратно в её колоду не возвращается
+        self.assertEqual(store.themes_left(room), len(TEST_THEMES) - 1)
         self.assertIn(used_theme, store.used_theme_ids())
 
     def test_spy_leaving_during_playing_gives_civilians_win(self) -> None:
@@ -1209,7 +1231,7 @@ class DeckAndPersistenceTests(unittest.TestCase):
             used.append(theme_id)
             finish_round_civilians_win(store, code, players)
         self.assertEqual(set(used), {t["id"] for t in themes})
-        self.assertEqual(store.themes_left(), 0)
+        self.assertEqual(store.themes_left(store._rooms[code]), 0)
         with self.assertRaises(GameError) as ctx:
             store.start_round(code, players[0]["id"], players[0]["token"])
         self.assertEqual(ctx.exception.code, "no_themes")
@@ -1217,7 +1239,7 @@ class DeckAndPersistenceTests(unittest.TestCase):
         # после отказа состояние осталось result
         self.assertEqual(store._rooms[code].phase, "result")
 
-    def test_theme_never_repeats_across_rooms(self) -> None:
+    def test_each_room_starts_with_full_deck(self) -> None:
         store = GameStore(
             themes=TEST_THEMES,
             rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0),
@@ -1229,63 +1251,55 @@ class DeckAndPersistenceTests(unittest.TestCase):
         first_theme = store._rooms[code_a].theme["id"]
         store.start_round(code_b, players_b[0]["id"], players_b[0]["token"])
         second_theme = store._rooms[code_b].theme["id"]
-        self.assertNotEqual(first_theme, second_theme)
-        self.assertEqual(store.themes_left(), len(TEST_THEMES) - 2)
+        # Новая комната получает полную колоду, поэтому тема может совпасть.
+        self.assertEqual(first_theme, second_theme)
+        self.assertEqual(store.themes_left(store._rooms[code_a]), len(TEST_THEMES) - 1)
+        self.assertEqual(store.themes_left(store._rooms[code_b]), len(TEST_THEMES) - 1)
+        self.assertEqual(store.themes_left(), len(TEST_THEMES))
+        # Внутри каждой комнаты темы по-прежнему не повторяются.
+        finish_round_civilians_win(store, code_a, players_a)
+        finish_round_civilians_win(store, code_b, players_b)
+        store.start_round(code_a, players_a[0]["id"], players_a[0]["token"])
+        store.start_round(code_b, players_b[0]["id"], players_b[0]["token"])
+        self.assertNotEqual(store._rooms[code_a].theme["id"], first_theme)
+        self.assertNotEqual(store._rooms[code_b].theme["id"], second_theme)
 
-    def test_used_themes_persist_across_restart(self) -> None:
+    def test_used_file_is_ignored_and_rooms_have_own_decks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            used_file = Path(tmp) / "data" / "used_themes.json"
+            used_file = Path(tmp) / "used.json"
             store1 = GameStore(
                 themes=TEST_THEMES,
                 rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0),
                 used_file=used_file,
                 persist=True,
             )
+            self.assertEqual(store1.used_theme_ids(), [])
+            self.assertEqual(store1.themes_left(), len(TEST_THEMES))
             code1, players1 = make_room(store1, 3, "A")
             store1.start_round(code1, players1[0]["id"], players1[0]["token"])
             self.assertEqual(store1._rooms[code1].theme["id"], "t1")
-            self.assertTrue(used_file.exists())
-            saved = json.loads(used_file.read_text(encoding="utf-8"))
-            self.assertEqual(saved["used_theme_ids"], ["t1"])
+            self.assertEqual(store1.used_theme_ids(), ["t1"])
+            # Глобальный файл использованных тем больше не создаётся и не читается.
+            self.assertFalse(used_file.exists())
 
-            # «Перезапуск сервера»: новый GameStore читает тот же файл
+            used_file.write_text('{"used_theme_ids": ["pudge", "unknown-theme", 42]}', encoding="utf-8")
             store2 = GameStore(
                 themes=TEST_THEMES,
                 rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0),
                 used_file=used_file,
                 persist=True,
             )
-            self.assertEqual(store2.used_theme_ids(), ["t1"])
-            self.assertEqual(store2.themes_left(), len(TEST_THEMES) - 1)
+            self.assertEqual(store2.used_theme_ids(), [])
+            self.assertEqual(store2.themes_left(), len(TEST_THEMES))
             code2, players2 = make_room(store2, 3, "B")
             store2.start_round(code2, players2[0]["id"], players2[0]["token"])
-            self.assertEqual(store2._rooms[code2].theme["id"], "t2")
-            saved = json.loads(used_file.read_text(encoding="utf-8"))
-            self.assertEqual(saved["used_theme_ids"], ["t1", "t2"])
-
-            # и в первой (старой) комнате из первого запуска тема тоже не повторится
-            code3, players3 = make_room(store1, 3, "C")
-            store1.start_round(code3, players3[0]["id"], players3[0]["token"])
-            self.assertEqual(store1._rooms[code3].theme["id"], "t2")
-
-    def test_used_file_ignores_unknown_ids_and_corruption(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            used_file = Path(tmp) / "used.json"
-            used_file.write_text('{"used_theme_ids": ["pudge", "unknown-theme", 42]}', encoding="utf-8")
-            store = GameStore(rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0), used_file=used_file)
-            self.assertEqual(store.used_theme_ids(), ["pudge"])
-            self.assertEqual(store.themes_left(), len(THEMES) - 1)
-            code, players = make_room(store, 3)
-            store.start_round(code, players[0]["id"], players[0]["token"])
-            self.assertNotEqual(store._rooms[code].theme["id"], "pudge")
-            saved = json.loads(used_file.read_text(encoding="utf-8"))
-            self.assertIn("pudge", saved["used_theme_ids"])
-            self.assertEqual(len(saved["used_theme_ids"]), 2)
+            # Новая комната снова получает t1 — темы между комнатами не расходуются.
+            self.assertEqual(store2._rooms[code2].theme["id"], "t1")
 
             used_file.write_text("{broken json", encoding="utf-8")
-            store2 = GameStore(used_file=used_file)
-            self.assertEqual(store2.used_theme_ids(), [])
-            self.assertEqual(store2.themes_left(), len(THEMES))
+            store3 = GameStore(themes=TEST_THEMES, used_file=used_file, persist=True)
+            self.assertEqual(store3.used_theme_ids(), [])
+            self.assertEqual(store3.themes_left(), len(TEST_THEMES))
 
     def test_env_used_file_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1295,7 +1309,8 @@ class DeckAndPersistenceTests(unittest.TestCase):
                 store = GameStore(rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0))
                 code, players = make_room(store, 3)
                 store.start_round(code, players[0]["id"], players[0]["token"])
-                self.assertTrue(path.exists())
+                # Переменная окружения осталась для совместимости, но файл не пишется.
+                self.assertFalse(path.exists())
             with mock.patch.dict(os.environ, {USED_THEMES_ENV: ""}):
                 self.assertNotEqual(default_used_file(), path)
 
@@ -1398,7 +1413,7 @@ class FactsModeTests(unittest.TestCase):
     # ------------------------------------------------------------------ #
 
     def test_modes_constant_and_default(self) -> None:
-        self.assertEqual(MODES, ("spy", "facts", "whoami", "croc"))
+        self.assertEqual(MODES, ("spy", "facts", "whoami", "croc", "quiz", "codenames"))
         store, _ = make_store()
         code, players = make_room(store, 3)
         st = store.get_state(code, players[0]["id"], players[0]["token"])
@@ -4108,6 +4123,684 @@ class CrocModeTests(unittest.TestCase):
             draw(sid=CROC_DRAW_MAX_STROKES + 1, g=g4, points=[1, 1])
         self.assertEqual((ctx.exception.code, ctx.exception.status), ("draw_full", 409))
         self.assertEqual(len(room.croc_draw), CROC_DRAW_MAX_STROKES)
+
+
+class QuizModeTests(unittest.TestCase):
+    def _quiz_room(self, count: int = 3, seed: int = 7):
+        store, clock = make_store(seed=seed)
+        code, players = make_room(store, count)
+        store.set_mode(code, players[0]["id"], players[0]["token"], "quiz")
+        st = store.start_round(code, players[0]["id"], players[0]["token"])
+        return store, clock, code, players, st
+
+    def _correct_id(self, store, code):
+        room = store._rooms[code]
+        return room.quiz_questions[room.quiz_index]["correct_id"]
+
+    def _wrong_id(self, store, code):
+        room = store._rooms[code]
+        question = room.quiz_questions[room.quiz_index]
+        return next(o["id"] for o in question["options"] if o["id"] != question["correct_id"])
+
+    def test_quiz_setup_validation_and_mode(self) -> None:
+        store, clock, code, players, st = self._quiz_room(3)
+        room = store._rooms[code]
+        self.assertEqual(st["mode"], "quiz")
+        self.assertEqual(st["mode_label"], "Дота-квиз")
+        self.assertEqual(st["phase"], "quiz_question")
+        self.assertEqual(st["round_number"], 1)
+        self.assertEqual(st["quiz_total"], QUIZ_QUESTIONS)
+        self.assertEqual(st["quiz_number"], 1)
+        self.assertEqual(st["quiz_category"], "test")
+        self.assertEqual(st["quiz_category_label"], "Dota 2")
+        self.assertEqual(st["quiz_description"], room.quiz_questions[0]["description"])
+        self.assertEqual(len(st["quiz_options"]), QUIZ_OPTIONS)
+        self.assertEqual(len({o["id"] for o in st["quiz_options"]}), QUIZ_OPTIONS)
+        self.assertEqual(len({o["name"] for o in st["quiz_options"]}), QUIZ_OPTIONS)
+        ids = {o["id"] for o in st["quiz_options"]}
+        self.assertIn(self._correct_id(store, code), ids)
+        self.assertEqual(st["quiz_answered_ids"], [])
+        self.assertEqual(st["quiz_answered_count"], 0)
+        self.assertIsNone(st["quiz_correct_id"])
+        self.assertEqual(st["quiz_answers"], [])
+        self.assertEqual(st["quiz_turn_points"], [])
+        self.assertEqual(st["quiz_summary"], [])
+        self.assertIsNone(st["you"]["quiz_answer"])
+        self.assertEqual(st["quiz_constraints"]["questions"], QUIZ_QUESTIONS)
+        self.assertEqual(st["quiz_constraints"]["options"], QUIZ_OPTIONS)
+        self.assertGreater(st["phase_remaining_ms"], 0)
+        self.assertLessEqual(st["phase_remaining_ms"], QUIZ_QUESTION_SECONDS * 1000)
+        # Квиз не расходует темы из колоды комнаты.
+        self.assertEqual(room.used_theme_ids, set())
+        self.assertEqual(store.themes_left(room), len(TEST_THEMES))
+        self.assertEqual(len(room.quiz_questions), QUIZ_QUESTIONS)
+        self.assertTrue(all(len(q["options"]) == QUIZ_OPTIONS for q in room.quiz_questions))
+
+        # отвечать можно только в фазе вопроса и только участникам
+        with self.assertRaises(GameError) as ctx:
+            store.answer_quiz(code, players[0]["id"], players[0]["token"], "no-such-option")
+        self.assertEqual(ctx.exception.code, "bad_request")
+        for bad in (None, 42, True, [], {}):
+            with self.assertRaises(GameError) as ctx:
+                store.answer_quiz(code, players[0]["id"], players[0]["token"], bad)
+            self.assertEqual(ctx.exception.code, "bad_request")
+        # сменить ответ или ответить дважды нельзя
+        correct = self._correct_id(store, code)
+        wrong = self._wrong_id(store, code)
+        st = store.answer_quiz(code, players[0]["id"], players[0]["token"], correct)
+        self.assertIn(players[0]["id"], st["quiz_answered_ids"])
+        self.assertEqual(st["you"]["quiz_answer"], correct)
+        with self.assertRaises(GameError) as ctx:
+            store.answer_quiz(code, players[0]["id"], players[0]["token"], wrong)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("already_answered", 409))
+        with self.assertRaises(GameError) as ctx:
+            store.next_quiz(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_quiz_answers_scoring_reveal_and_next(self) -> None:
+        store, clock, code, players, st = self._quiz_room(3)
+        p0, p1, p2 = players
+        correct = self._correct_id(store, code)
+        wrong = self._wrong_id(store, code)
+        st = store.answer_quiz(code, p0["id"], p0["token"], correct)
+        self.assertEqual(st["phase"], "quiz_question")
+        st = store.answer_quiz(code, p1["id"], p1["token"], correct)
+        self.assertEqual(st["phase"], "quiz_question")
+        st = store.answer_quiz(code, p2["id"], p2["token"], wrong)
+        # все ответили — разгадка наступила сразу
+        self.assertEqual(st["phase"], "quiz_reveal")
+        self.assertEqual(st["quiz_correct_id"], correct)
+        self.assertEqual(st["quiz_correct_name"], store._rooms[code].quiz_questions[0]["name"])
+        self.assertEqual(st["quiz_first_correct_id"], p0["id"])
+        self.assertEqual(st["quiz_first_correct_name"], p0["name"])
+        self.assertFalse(st["quiz_timed_out"])
+        self.assertEqual(st["quiz_answered_count"], 3)
+        self.assertGreater(st["phase_remaining_ms"], 0)
+        self.assertLessEqual(st["phase_remaining_ms"], QUIZ_REVEAL_SECONDS * 1000)
+        answers = {a["player_id"]: a for a in st["quiz_answers"]}
+        self.assertEqual(answers[p0["id"]]["points"], QUIZ_POINTS_CORRECT + QUIZ_POINTS_SPEED)
+        self.assertEqual(answers[p1["id"]]["points"], QUIZ_POINTS_CORRECT)
+        self.assertEqual(answers[p2["id"]]["points"], 0)
+        self.assertTrue(answers[p0["id"]]["correct"])
+        self.assertFalse(answers[p2["id"]]["correct"])
+        tp = {r["id"]: r["points"] for r in st["quiz_turn_points"]}
+        self.assertEqual(tp, {p0["id"]: 3, p1["id"]: 2})
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores, {p0["id"]: 3, p1["id"]: 2, p2["id"]: 0})
+        # после разгадки отвечать нельзя
+        with self.assertRaises(GameError) as ctx:
+            store.answer_quiz(code, p0["id"], p0["token"], correct)
+        self.assertEqual(ctx.exception.code, "conflict")
+        # только хост открывает следующий вопрос
+        with self.assertRaises(GameError) as ctx:
+            store.next_quiz(code, p1["id"], p1["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.next_quiz(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "quiz_question")
+        self.assertEqual(st["quiz_number"], 2)
+        self.assertEqual(st["quiz_answered_ids"], [])
+        self.assertEqual(st["quiz_answers"], [])
+        self.assertIsNone(st["you"]["quiz_answer"])
+        self.assertEqual(st["quiz_correct_id"], None)
+        # очки за первый вопрос сохраняются
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores, {p0["id"]: 3, p1["id"]: 2, p2["id"]: 0})
+
+    def test_quiz_timeouts_and_auto_advance(self) -> None:
+        store, clock, code, players, st = self._quiz_room(3)
+        p0, p1, p2 = players
+        correct = self._correct_id(store, code)
+        store.answer_quiz(code, p0["id"], p0["token"], correct)
+        clock.advance(QUIZ_QUESTION_SECONDS + 0.1)
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "quiz_reveal")
+        self.assertTrue(st["quiz_timed_out"])
+        answers = {a["player_id"]: a for a in st["quiz_answers"]}
+        self.assertEqual(answers[p0["id"]]["points"], 3)
+        self.assertIsNone(answers[p1["id"]]["option_id"])
+        self.assertIsNone(answers[p2["id"]]["option_id"])
+        # через 20 секунд вопрос сменяется сам
+        clock.advance(QUIZ_REVEAL_SECONDS + 0.1)
+        st = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "quiz_question")
+        self.assertEqual(st["quiz_number"], 2)
+        self.assertEqual(st["quiz_answered_ids"], [])
+        self.assertFalse(st["quiz_timed_out"])
+
+    def test_quiz_full_game_winner_summary_and_to_lobby(self) -> None:
+        store, clock, code, players, st = self._quiz_room(3)
+        p0, p1, p2 = players
+        first_question_name = store._rooms[code].quiz_questions[0]["name"]
+        for qnum in range(1, QUIZ_QUESTIONS + 1):
+            self.assertEqual(st["quiz_number"], qnum)
+            correct = self._correct_id(store, code)
+            wrong = self._wrong_id(store, code)
+            store.answer_quiz(code, p0["id"], p0["token"], correct)
+            store.answer_quiz(code, p1["id"], p1["token"], correct)
+            st = store.answer_quiz(code, p2["id"], p2["token"], wrong)
+            self.assertEqual(st["phase"], "quiz_reveal")
+            st = store.next_quiz(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], p0["id"])
+        self.assertEqual(st["quiz_winner_id"], p0["id"])
+        self.assertIn(p0["name"], st["result_reason"])
+        self.assertEqual(len(st["quiz_summary"]), QUIZ_QUESTIONS)
+        first = st["quiz_summary"][0]
+        self.assertEqual(first["number"], 1)
+        self.assertEqual(first["correct_name"], first_question_name)
+        self.assertEqual(len(first["answers"]), 3)
+        self.assertEqual(len(first["points"]), 2)
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores[p0["id"]], 3 * QUIZ_QUESTIONS)
+        self.assertEqual(scores[p1["id"]], 2 * QUIZ_QUESTIONS)
+        self.assertEqual(scores[p2["id"]], 0)
+        rp = {r["id"]: r["points"] for r in st["round_points"]}
+        self.assertEqual(rp[p0["id"]], 3 * QUIZ_QUESTIONS)
+        self.assertEqual(rp[p1["id"]], 2 * QUIZ_QUESTIONS)
+        # в итогах нельзя отвечать/листать вопросы
+        with self.assertRaises(GameError) as ctx:
+            store.next_quiz(code, p0["id"], p0["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.answer_quiz(code, p0["id"], p0["token"], "x")
+        self.assertEqual(ctx.exception.code, "conflict")
+        # только хост возвращает в лобби, очки сохраняются, можно сменить игру
+        with self.assertRaises(GameError) as ctx:
+            store.to_lobby(code, p1["id"], p1["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.to_lobby(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["mode"], "quiz")
+        self.assertEqual(st["quiz_summary"], [])
+        self.assertEqual(st["quiz_total"], 0)
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, scores)
+        st = store.set_mode(code, p0["id"], p0["token"], "codenames")
+        self.assertEqual(st["mode"], "codenames")
+        self.assertEqual(st["mode_label"], "Кодовые имена")
+
+    def test_quiz_draw_and_leave_cancel(self) -> None:
+        store, clock, code, players, st = self._quiz_room(3)
+        p0, p1, p2 = players
+        for i in range(QUIZ_QUESTIONS):
+            wrong = self._wrong_id(store, code)
+            for p in players:
+                st = store.answer_quiz(code, p["id"], p["token"], wrong)
+            self.assertEqual(st["phase"], "quiz_reveal")
+            st = store.next_quiz(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["quiz_winner_id"])
+        self.assertIn("ничья", st["result_reason"])
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, {p["id"]: 0 for p in players})
+        self.assertEqual(len(st["quiz_summary"]), QUIZ_QUESTIONS)
+
+        # выход во время вопроса при нехватке игроков отменяет игру
+        store2, clock2, code2, players2, st2 = self._quiz_room(3)
+        res = store2.leave_room(code2, players2[2]["id"], players2[2]["token"])
+        self.assertFalse(res["closed"])
+        st2 = store2.get_state(code2, players2[0]["id"], players2[0]["token"])
+        self.assertEqual(st2["phase"], "lobby")
+        self.assertIn("Игра отменена", st2["notice"])
+        self.assertEqual(st2["quiz_total"], 0)
+
+    def test_quiz_first_bonus_transfers_after_author_leaves(self) -> None:
+        store, clock, code, players, st = self._quiz_room(4)
+        p0, p1, p2, p3 = players
+        correct = self._correct_id(store, code)
+        wrong = self._wrong_id(store, code)
+        store.answer_quiz(code, p0["id"], p0["token"], correct)
+        store.leave_room(code, p0["id"], p0["token"])
+        st = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "quiz_question")
+        self.assertEqual(len(st["players"]), 3)
+        store.answer_quiz(code, p1["id"], p1["token"], correct)
+        store.answer_quiz(code, p2["id"], p2["token"], wrong)
+        st = store.answer_quiz(code, p3["id"], p3["token"], wrong)
+        # теперь p1 — первый верно ответивший из оставшихся, получает +3
+        self.assertEqual(st["phase"], "quiz_reveal")
+        answers = {a["player_id"]: a for a in st["quiz_answers"]}
+        self.assertEqual(answers[p1["id"]]["points"], QUIZ_POINTS_CORRECT + QUIZ_POINTS_SPEED)
+        self.assertEqual(st["quiz_first_correct_name"], p1["name"])
+
+
+class CodenamesModeTests(unittest.TestCase):
+    def _codenames_room(self, count: int = 5):
+        store, clock = make_store(rng=ScriptedRng(theme_index=0, spy_index=-1, random_value=0.0))
+        code, players = make_room(store, count)
+        store.set_mode(code, players[0]["id"], players[0]["token"], "codenames")
+        st = store.start_round(code, players[0]["id"], players[0]["token"])
+        return store, clock, code, players, st
+
+    def _by_id(self, players, pid):
+        return next(p for p in players if p["id"] == pid)
+
+    def _correct_clue(self, n: int = 1) -> str:
+        return f"Ъыф{n}"
+
+    def _state(self, store, code, player):
+        return store.get_state(code, player["id"], player["token"])
+
+    def _captain(self, st, team):
+        return st["codenames_captains"][team]
+
+    def _clue(self, store, code, players, st, word="Ъыф", number=9):
+        team = st["codenames_turn_team"]
+        cap_id = self._captain(st, team)["id"]
+        cap = self._by_id(players, cap_id)
+        return store.submit_codenames_clue(code, cap_id, cap["token"], word, number)
+
+    def _guess(self, store, code, players, st, index):
+        team = st["codenames_turn_team"]
+        cap_id = self._captain(st, team)["id"]
+        team_ids = [m["id"] for m in st["codenames_teams"][team]]
+        guessers = [x for x in team_ids if x != cap_id] or team_ids
+        p = self._by_id(players, guessers[0])
+        return store.guess_codenames(code, p["id"], p["token"], index)
+
+    def test_codenames_bank_and_mode(self) -> None:
+        self.assertEqual(len(CODENAMES_WORDS), 102)
+        self.assertEqual(len(set(CODENAMES_WORDS)), 102)
+        self.assertTrue(all(" " not in w and w for w in CODENAMES_WORDS))
+        self.assertGreaterEqual(len(CODENAMES_WORDS), 25)
+        self.assertEqual(len(set(w.lower() for w in CODENAMES_WORDS)), 102)
+        store, clock, code, players, st = self._codenames_room(5)
+        self.assertEqual(st["mode"], "codenames")
+        self.assertEqual(st["mode_label"], "Кодовые имена")
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(len(st["codenames_board"]), CODENAMES_GRID)
+        words = [c["word"] for c in st["codenames_board"]]
+        self.assertEqual(len(words), 25)
+        self.assertEqual(len(set(words)), 25)
+        self.assertTrue(all(w in CODENAMES_WORDS for w in words))
+        self.assertEqual(store._rooms[code].used_theme_ids, set())
+        self.assertEqual(store.themes_left(store._rooms[code]), len(TEST_THEMES))
+        # команды, капитаны и стартовая команда
+        teams = st["codenames_teams"]
+        team_ids = [m["id"] for team in ("radiant", "dire") for m in teams[team]]
+        self.assertEqual(sorted(team_ids), sorted(p["id"] for p in players))
+        self.assertEqual(abs(len(teams["radiant"]) - len(teams["dire"])), 1)
+        for team in ("radiant", "dire"):
+            self.assertTrue(teams[team])
+            caps = [m for m in teams[team] if m["is_captain"]]
+            self.assertEqual(len(caps), 1)
+            self.assertEqual(st["codenames_captains"][team]["id"], caps[0]["id"])
+        self.assertEqual(st["codenames_start_team"], st["codenames_turn_team"])
+        self.assertIn(st["codenames_turn_team"], ("radiant", "dire"))
+        # ключ-карта: 9/8/7/1 (смотрим внутреннее поле, т.к. хост-оперативник ключа не видит)
+        owners = [c["owner"] for c in store._rooms[code].codenames_board]
+        first = st["codenames_start_team"]
+        second = "radiant" if first == "dire" else "dire"
+        self.assertEqual(owners.count(first), CODENAMES_FIRST_CARDS)
+        self.assertEqual(owners.count(second), CODENAMES_SECOND_CARDS)
+        self.assertEqual(owners.count("neutral"), CODENAMES_NEUTRAL_CARDS)
+        self.assertEqual(owners.count("assassin"), CODENAMES_ASSASSIN_CARDS)
+        self.assertEqual(st["codenames_remaining"], {first: 9, second: 8})
+        self.assertEqual(st["codenames_constraints"]["grid"], CODENAMES_GRID)
+        self.assertEqual(st["codenames_constraints"]["size"], 5)
+        self.assertEqual(st["codenames_constraints"]["cards_first"], CODENAMES_FIRST_CARDS)
+        self.assertEqual(st["codenames_constraints"]["cards_second"], CODENAMES_SECOND_CARDS)
+        self.assertEqual(st["codenames_constraints"]["cards_neutral"], CODENAMES_NEUTRAL_CARDS)
+        self.assertEqual(st["codenames_constraints"]["cards_assassin"], CODENAMES_ASSASSIN_CARDS)
+        self.assertEqual(st["codenames_constraints"]["clue_max_len"], CODENAMES_CLUE_MAX_LEN)
+        self.assertEqual(st["codenames_constraints"]["points_win"], CODENAMES_POINTS_WIN)
+
+    def test_codenames_key_privacy_and_you_flags(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        p0, p1, p2, p3, p4 = players
+        # Детерминированный ScriptedRng: radiant [P0,P1,P2], dire [P3,P4],
+        # капитаны — последние в команде (P2 и P4), первым ходит dire.
+        self.assertEqual(st["codenames_turn_team"], "dire")
+        self.assertEqual(self._captain(st, "radiant")["id"], p2["id"])
+        self.assertEqual(self._captain(st, "dire")["id"], p4["id"])
+        for cap in (p2, p4):
+            sc = self._state(store, code, cap)
+            self.assertTrue(sc["you"]["codenames_is_captain"])
+            self.assertTrue(all(c["owner"] is not None for c in sc["codenames_board"]))
+            self.assertFalse(sc["you"]["codenames_can_guess"])
+        self.assertTrue(self._state(store, code, p4)["you"]["codenames_can_clue"])
+        self.assertFalse(self._state(store, code, p2)["you"]["codenames_can_clue"])
+        for op in (p0, p1, p3):
+            so = self._state(store, code, op)
+            self.assertFalse(so["you"]["codenames_is_captain"])
+            self.assertFalse(so["you"]["codenames_can_clue"])
+            self.assertFalse(so["you"]["codenames_can_guess"])
+            self.assertFalse(so["you"]["codenames_can_end_turn"])
+            self.assertTrue(all(c["owner"] is None for c in so["codenames_board"]))
+        self.assertEqual(self._state(store, code, p3)["you"]["codenames_team"], "dire")
+        self.assertEqual(self._state(store, code, p0)["you"]["codenames_team"], "radiant")
+        # приватность держится и в разгадывании: цвета скрыты до открытия
+        st = self._clue(store, code, players, st, "Ъыф", 2)
+        self.assertEqual(st["phase"], "codenames_guess")
+        so = self._state(store, code, p3)
+        self.assertTrue(so["you"]["codenames_can_guess"])
+        self.assertTrue(all(c["owner"] is None for c in so["codenames_board"]))
+        self.assertEqual(so["codenames_clue_word"], "Ъыф")
+        self.assertEqual(so["codenames_clue_number"], 2)
+        self.assertEqual(so["codenames_guesses_left"], 3)
+        self.assertEqual(so["codenames_turn_guesses"], 0)
+        # после открытия своей карточки её цвет виден всем, остальные — нет
+        st = self._guess(store, code, players, st, 0)
+        so = self._state(store, code, p3)
+        self.assertEqual(so["codenames_board"][0]["owner"], "dire")
+        self.assertTrue(so["codenames_board"][0]["revealed"])
+        self.assertTrue(all(c["owner"] is None for c in so["codenames_board"][1:]))
+        log = so["codenames_log"]
+        self.assertEqual(log[0]["type"], "clue")
+        self.assertEqual(log[0]["word"], "Ъыф")
+        self.assertEqual(log[1]["type"], "guess")
+        self.assertEqual(log[1]["index"], 0)
+        self.assertEqual(log[1]["owner"], "dire")
+
+    def test_codenames_clue_validation_same_root_and_number(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        p0, p1, p2, p3, p4 = players
+        room = store._rooms[code]
+        board_word = st["codenames_board"][0]["word"]
+        # не капитан / капитан другой команды / оперативник — 403
+        for p in (p0, p1, p2, p3):
+            with self.assertRaises(GameError) as ctx:
+                store.submit_codenames_clue(code, p["id"], p["token"], "Ъыф", 2)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        for bad_word in ("Два слова", "", "   ", "12345", "-", "Ъыф\nвторое", "x" * (CODENAMES_CLUE_MAX_LEN + 1), None, 42):
+            with self.assertRaises(GameError) as ctx:
+                store.submit_codenames_clue(code, p4["id"], p4["token"], bad_word, 2)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad_word)
+        for bad_num in (0, 10, -1, 1.5, True, False, None, "abc", "2.5", "0", "10", 100):
+            with self.assertRaises(GameError) as ctx:
+                store.submit_codenames_clue(code, p4["id"], p4["token"], "Ъыф", bad_num)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad_num)
+        # слово с поля и однокоренные запрещены
+        with self.assertRaises(GameError) as ctx:
+            store.submit_codenames_clue(code, p4["id"], p4["token"], board_word, 2)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("clue_violates", 400))
+        self.assertIn(board_word, [c["word"] for c in st["codenames_board"]])
+        self.assertTrue(clue_matches_word(board_word, board_word + "ик"))
+        with self.assertRaises(GameError) as ctx:
+            store.submit_codenames_clue(code, p4["id"], p4["token"], board_word + "ик", 2)
+        self.assertEqual(ctx.exception.code, "clue_violates")
+        self.assertTrue(clue_violates_board(board_word, [board_word]))
+        # всё ещё фаза подсказки, ничего не записалось
+        self.assertEqual(room.phase, "codenames_clue")
+        self.assertEqual(st["codenames_log"], [])
+        # корректные границы: число 1..9, строка-число разрешена
+        st = store.submit_codenames_clue(code, p4["id"], p4["token"], "Ъыф", 9)
+        self.assertEqual(st["phase"], "codenames_guess")
+        self.assertEqual(st["codenames_clue_number"], 9)
+        self.assertEqual(st["codenames_guesses_left"], 10)
+        self.assertEqual(st["codenames_turn_guesses"], 0)
+        self.assertEqual(st["codenames_log"][-1]["type"], "clue")
+        self.assertEqual(st["codenames_log"][-1]["captain_id"], p4["id"])
+
+    def test_codenames_guess_restrictions_own_neutral_and_limit(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        p0, p1, p2, p3, p4 = players
+        st = self._clue(store, code, players, st, "Ъыф", 2)  # 3 попытки
+        # капитан ходящей команды и игроки другой команды открывать не могут
+        with self.assertRaises(GameError) as ctx:
+            store.guess_codenames(code, p4["id"], p4["token"], 0)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        for p in (p0, p1, p2):
+            with self.assertRaises(GameError) as ctx:
+                store.guess_codenames(code, p["id"], p["token"], 0)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        for bad_idx in (-1, 25, 100, 1.5, True, False, None, "abc", "1.5"):
+            with self.assertRaises(GameError) as ctx:
+                store.guess_codenames(code, p3["id"], p3["token"], bad_idx)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad_idx)
+        # своя карточка — можно продолжать
+        st = self._guess(store, code, players, st, 0)
+        self.assertEqual(st["phase"], "codenames_guess")
+        self.assertEqual(st["codenames_turn_guesses"], 1)
+        self.assertEqual(st["codenames_guesses_left"], 2)
+        self.assertEqual(st["codenames_turn_team"], "dire")
+        with self.assertRaises(GameError) as ctx:
+            store.guess_codenames(code, p3["id"], p3["token"], 0)
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("card_revealed", 409))
+        # своя вторая карточка — попытки ещё есть (limit = 2, попыток 3)
+        st = self._guess(store, code, players, st, 1)
+        self.assertEqual(st["phase"], "codenames_guess")
+        self.assertEqual(st["codenames_turn_guesses"], 2)
+        self.assertEqual(st["codenames_guesses_left"], 1)
+        st = self._guess(store, code, players, st, 2)
+        # попытки кончились (3 = число 2 + 1) — ход сразу переходит radiant
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["codenames_turn_team"], "radiant")
+        self.assertEqual(st["codenames_guesses_left"], 0)
+        self.assertEqual(st["codenames_turn_guesses"], 0)
+        self.assertEqual(st["codenames_log"][-1]["type"], "turn_end")
+        self.assertEqual(st["codenames_log"][-1]["reason"], "limit")
+        self.assertEqual(st["codenames_remaining"], {"radiant": 8, "dire": 6})
+        # radiant: нейтральная карточка сразу передаёт ход dire
+        st = self._clue(store, code, players, st, "Ъыф2", 1)
+        self.assertEqual(st["codenames_turn_team"], "radiant")
+        neutral_idx = next(c["index"] for c in self._state(store, code, p2)["codenames_board"] if c["owner"] == "neutral")
+        st = self._guess(store, code, players, st, neutral_idx)
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["codenames_turn_team"], "dire")
+        self.assertEqual(st["codenames_log"][-2]["type"], "guess")
+        self.assertEqual(st["codenames_log"][-2]["owner"], "neutral")
+        self.assertEqual(st["codenames_log"][-1]["reason"], "neutral")
+        self.assertTrue(st["codenames_board"][neutral_idx]["revealed"])
+        self.assertEqual(st["codenames_remaining"], {"radiant": 8, "dire": 6})
+
+    def test_codenames_opponent_card_passes_turn_and_can_win(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        st = self._clue(store, code, players, st, "Ъыф", 9)
+        # открываем карточку соперника — она засчитывается radiant, ход сразу его
+        st = self._guess(store, code, players, st, 9)
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["codenames_turn_team"], "radiant")
+        self.assertEqual(st["codenames_remaining"], {"radiant": 7, "dire": 9})
+        self.assertTrue(st["codenames_board"][9]["revealed"])
+        self.assertEqual(st["codenames_log"][-1]["type"], "turn_end")
+        self.assertEqual(st["codenames_log"][-1]["reason"], "opponent_card")
+        # если последняя карточка соперника открыта — соперник сразу побеждает
+        store2, clock2, code2, players2, st2 = self._codenames_room(5)
+        room2 = store2._rooms[code2]
+        for idx in range(9, 16):
+            room2.codenames_board[idx]["revealed"] = True
+        st2 = self._clue(store2, code2, players2, st2, "Ъыф", 2)
+        st2 = self._guess(store2, code2, players2, st2, 16)
+        self.assertEqual(st2["phase"], "result")
+        self.assertEqual(st2["winner"], "radiant")
+        self.assertEqual(st2["codenames_winner_team"], "radiant")
+        self.assertIn("открыла все свои карточки", st2["result_reason"])
+        scores = {p["id"]: p["score"] for p in st2["players"]}
+        for m in st2["codenames_teams"]["radiant"]:
+            self.assertEqual(scores[m["id"]], CODENAMES_POINTS_WIN)
+        for m in st2["codenames_teams"]["dire"]:
+            self.assertEqual(scores[m["id"]], 0)
+
+    def test_codenames_assassin_loses_and_result_to_lobby(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        p0, p1, p2, p3, p4 = players
+        st = self._clue(store, code, players, st, "Ъыф", 2)
+        assassin_idx = next(c["index"] for c in self._state(store, code, p4)["codenames_board"] if c["owner"] == "assassin")
+        st = self._guess(store, code, players, st, assassin_idx)
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "radiant")
+        self.assertEqual(st["codenames_winner_team"], "radiant")
+        self.assertIn("Убийцу", st["result_reason"])
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        for m in st["codenames_teams"]["radiant"]:
+            self.assertEqual(scores[m["id"]], CODENAMES_POINTS_WIN)
+        for m in st["codenames_teams"]["dire"]:
+            self.assertEqual(scores[m["id"]], 0)
+        # в итогах ключ-карта открыта всем, даже оперативникам
+        for p in (p0, p1, p3):
+            sr = self._state(store, code, p)
+            self.assertEqual(sr["phase"], "result")
+            self.assertTrue(all(c["owner"] is not None for c in sr["codenames_board"]))
+            self.assertFalse(sr["you"]["codenames_can_guess"])
+            self.assertFalse(sr["you"]["codenames_can_clue"])
+            self.assertFalse(sr["you"]["codenames_can_end_turn"])
+        rp = {r["id"]: r["points"] for r in st["round_points"]}
+        self.assertEqual(len(rp), 3)
+        # только хост может вернуться в лобби; доска и лог сбрасываются, очки — нет
+        with self.assertRaises(GameError) as ctx:
+            store.to_lobby(code, p1["id"], p1["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        with self.assertRaises(GameError) as ctx:
+            store.guess_codenames(code, p3["id"], p3["token"], 0)
+        self.assertEqual(ctx.exception.code, "conflict")
+        st = store.to_lobby(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["mode"], "codenames")
+        self.assertEqual(st["codenames_board"], [])
+        self.assertEqual(st["codenames_log"], [])
+        self.assertEqual(st["codenames_teams"], {"radiant": [], "dire": []})
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, scores)
+        # можно переключить игру и начать новую
+        st = store.set_mode(code, p0["id"], p0["token"], "quiz")
+        self.assertEqual(st["mode"], "quiz")
+        st = store.start_round(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "quiz_question")
+        self.assertEqual(st["mode"], "quiz")
+
+    def test_codenames_own_cards_win_and_scores(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        st = self._clue(store, code, players, st, "Ъыф", 9)
+        # У dire 9 своих карточек (индексы 0..8); открываем все за один ход.
+        for idx in range(8):
+            st = self._guess(store, code, players, st, idx)
+            self.assertEqual(st["phase"], "codenames_guess")
+        st = self._guess(store, code, players, st, 8)
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(st["winner"], "dire")
+        self.assertEqual(st["codenames_winner_team"], "dire")
+        self.assertIn("открыла все свои карточки", st["result_reason"])
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        for m in st["codenames_teams"]["dire"]:
+            self.assertEqual(scores[m["id"]], CODENAMES_POINTS_WIN)
+        for m in st["codenames_teams"]["radiant"]:
+            self.assertEqual(scores[m["id"]], 0)
+        self.assertEqual(st["codenames_remaining"], {"radiant": 8, "dire": 0})
+        self.assertEqual(len([c for c in st["codenames_board"] if c["revealed"]]), 9)
+
+    def test_codenames_voluntary_end_turn_and_3_player_captain_fallback(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        p0, p1, p2, p3, p4 = players
+        st = self._clue(store, code, players, st, "Ъыф", 9)
+        # до первой открытой карточки закончить ход нельзя
+        for p in (p3, p4, p0):
+            with self.assertRaises(GameError) as ctx:
+                store.end_codenames_turn(code, p["id"], p["token"])
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("must_guess" if p is p3 else "forbidden", 409 if p is p3 else 403))
+        st = self._guess(store, code, players, st, 0)
+        self.assertTrue(self._state(store, code, p3)["you"]["codenames_can_end_turn"])
+        self.assertFalse(self._state(store, code, p4)["you"]["codenames_can_end_turn"])
+        with self.assertRaises(GameError) as ctx:
+            store.end_codenames_turn(code, p4["id"], p4["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.end_codenames_turn(code, p3["id"], p3["token"])
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["codenames_turn_team"], "radiant")
+        self.assertEqual(st["codenames_log"][-1]["reason"], "voluntary")
+        self.assertEqual(st["codenames_guesses_left"], 0)
+
+        # 3 игрока: radiant [P0,P1] (капитан P1), dire [P2] (капитан и оперативник P2)
+        store3, clock3, code3, players3, st3 = self._codenames_room(3)
+        q0, q1, q2 = players3
+        # ScriptedRng: стартует dire, капитан dire — P2; он один в команде
+        self.assertEqual(st3["codenames_turn_team"], "dire")
+        self.assertEqual(self._captain(st3, "dire")["id"], q2["id"])
+        self.assertTrue(self._state(store3, code3, q2)["you"]["codenames_can_clue"])
+        st3 = store3.submit_codenames_clue(code3, q2["id"], q2["token"], "Ъыф", 2)
+        self.assertEqual(st3["phase"], "codenames_guess")
+        self.assertTrue(self._state(store3, code3, q2)["you"]["codenames_can_guess"])
+        # капитан-одиночка сам открывает карточку
+        st3 = store3.guess_codenames(code3, q2["id"], q2["token"], 0)
+        self.assertEqual(st3["phase"], "codenames_guess")
+        self.assertEqual(st3["codenames_turn_guesses"], 1)
+        st3 = store3.end_codenames_turn(code3, q2["id"], q2["token"])
+        self.assertEqual(st3["phase"], "codenames_clue")
+        self.assertEqual(st3["codenames_turn_team"], "radiant")
+
+    def test_codenames_timeouts(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        p0, p1, p2, p3, p4 = players
+        self.assertEqual(st["codenames_turn_team"], "dire")
+        clock.advance(CODENAMES_CLUE_SECONDS + 0.1)
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["codenames_turn_team"], "radiant")
+        self.assertEqual(st["codenames_log"][-1]["type"], "turn_end")
+        self.assertEqual(st["codenames_log"][-1]["reason"], "clue_timeout")
+        # подсказка radiant, затем таймаут отгадывания
+        st = store.submit_codenames_clue(code, p2["id"], p2["token"], "Ъыф", 2)
+        self.assertEqual(st["phase"], "codenames_guess")
+        clock.advance(CODENAMES_GUESS_SECONDS + 0.1)
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["codenames_turn_team"], "dire")
+        self.assertEqual(st["codenames_log"][-1]["reason"], "guess_timeout")
+        self.assertEqual(st["codenames_guesses_left"], 0)
+        self.assertEqual(st["codenames_turn_guesses"], 0)
+
+    def test_codenames_leave_and_team_empty_cancel(self) -> None:
+        store, clock, code, players, st = self._codenames_room(6)
+        p0, p1, p2, p3, p4, p5 = players
+        # radiant [P0,P1,P2] (капитан P2), dire [P3,P4,P5] (капитан P5), старт dire
+        self.assertEqual(self._captain(st, "dire")["id"], p5["id"])
+        self.assertEqual(self._captain(st, "radiant")["id"], p2["id"])
+        # уходит оперативник dire — команда и капитан на месте
+        store.leave_room(code, p4["id"], p4["token"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual([m["id"] for m in st["codenames_teams"]["dire"]], [p3["id"], p5["id"]])
+        self.assertEqual(st["codenames_turn_team"], "dire")
+        # уходит капитан dire — капитан переназначается из оставшихся (P3)
+        store.leave_room(code, p5["id"], p5["token"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual([m["id"] for m in st["codenames_teams"]["dire"]], [p3["id"]])
+        self.assertEqual(st["codenames_captains"]["dire"]["id"], p3["id"])
+        self.assertTrue(self._state(store, code, p3)["you"]["codenames_can_clue"])
+        # уходит капитан radiant P2 — капитан P1; остаётся 3 игрока
+        store.leave_room(code, p2["id"], p2["token"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["codenames_captains"]["radiant"]["id"], p1["id"])
+        self.assertEqual(len(st["players"]), 3)
+        # уходит ещё один — меньше 3, игра отменяется в лобби
+        store.leave_room(code, p1["id"], p1["token"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertIn("Игра отменена", st["notice"])
+        self.assertEqual(st["codenames_board"], [])
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, {p0["id"]: 0, p3["id"]: 0})
+
+        # 6 игроков: уход всех троих из dire опустошает команду — отмена при 3 игроках
+        store2, clock2, code2, players2, st2 = self._codenames_room(6)
+        for p in (players2[3], players2[4], players2[5]):
+            store2.leave_room(code2, p["id"], p["token"])
+        st2 = store2.get_state(code2, players2[0]["id"], players2[0]["token"])
+        self.assertEqual(st2["phase"], "lobby")
+        self.assertIn("без игроков", st2["notice"])
+        self.assertEqual(len(st2["players"]), 3)
+
+    def test_codenames_join_blocked_and_repeat_round(self) -> None:
+        store, clock, code, players, st = self._codenames_room(5)
+        for stage in ("codenames_clue", "codenames_guess"):
+            with self.subTest(stage=stage):
+                current = store._rooms[code].phase
+                self.assertEqual(current, stage)
+                with self.assertRaises(GameError) as ctx:
+                    store.join_room(code, "Late")
+                self.assertEqual(ctx.exception.code, "conflict")
+                if stage == "codenames_clue":
+                    st = self._clue(store, code, players, st, "Ъыф", 2)
+        # завершаем игру Убийцей, затем «Играть ещё» без лобби начинает новый раунд
+        # (при детерминированном ScriptedRng Убийца — последняя карточка, индекс 24)
+        assassin_idx = 24
+        # после подсказки dire всё ещё ходит dire
+        st = self._guess(store, code, players, st, assassin_idx)
+        self.assertEqual(st["phase"], "result")
+        scores_before = {p["id"]: p["score"] for p in st["players"]}
+        st = store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "codenames_clue")
+        self.assertEqual(st["round_number"], 2)
+        self.assertEqual(st["codenames_board"][0]["revealed"], False)
+        self.assertEqual(len(st["codenames_board"]), 25)
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, scores_before)
 
 
 if __name__ == "__main__":

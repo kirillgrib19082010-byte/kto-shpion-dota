@@ -47,7 +47,8 @@
     crocSidSeq: 0,
     crocTool: 0,
     crocWidth: 8,
-    crocDrawError: ''
+    crocDrawError: '',
+    codenamesClueDraft: null
   };
 
   // ------------------------------------------------------------------ //
@@ -167,7 +168,9 @@
   }
 
   function pollDelay() {
-    return state.room && state.room.phase === 'croc_clue' ? CROC_POLL_MS : POLL_MS;
+    var ph = state.room && state.room.phase;
+    return (ph === 'croc_clue' || ph === 'quiz_question' || ph === 'codenames_clue' || ph === 'codenames_guess')
+      ? CROC_POLL_MS : POLL_MS;
   }
 
   function startPolling() {
@@ -245,6 +248,10 @@
     }
     if (st.phase !== 'facts_writing') state.factsDraft = null;
     if (st.phase !== 'whoami_submit') state.whoamiDraft = null;
+    if (st.phase !== 'codenames_clue' ||
+        (state.codenamesClueDraft && state.codenamesClueDraft.key !== cnClueKey(st))) {
+      state.codenamesClueDraft = null;
+    }
     if (st.phase !== 'croc_clue') {
       state.crocClueDraft = null;
       state.crocGuessDraft = null;
@@ -439,7 +446,7 @@
   function rulesHtml() {
     var total = state.info && state.info.themes_total != null ? state.info.themes_total : 208;
     return '' +
-      '<p><b>В комнате четыре игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь. «Кто я?» — остальные придумывают и голосуют, кем является отгадывающий, а он угадывает это вопросами «да/нет». «Dota-крокодил» — ведущий рисует слово из Dota 2 на общей доске (и может подсказать текстом), а остальные угадывают его в ленте.</p>' +
+      '<p><b>В комнате шесть игр — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь. «Кто я?» — остальные придумывают и голосуют, кем является отгадывающий, а он угадывает это вопросами «да/нет». «Dota-крокодил» — ведущий рисует слово из Dota 2 на общей доске (и может подсказать текстом), а остальные угадывают его в ленте. «Дота-квиз» — все одновременно угадывают героя или предмет по описанию, выбирая один из четырёх вариантов. «Кодовые имена» — две команды, капитаны и поле 5×5 из слов Dota 2: капитан даёт подсказку «слово — число», а оперативники открывают карточки.</p>' +
       '<p><b>Кто шпион?</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам. Полного списка тем не видит никто: тема раскрывается только в конце раунда.</p>' +
       '<ol>' +
       '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
@@ -449,7 +456,7 @@
       '<li><b>Шпион ушёл от ответа.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
       '</ol>' +
       '<p><b>Очки в «Кто шпион?».</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
-      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2. В играх «Два факта и ложь», «Кто я?» и «Dota-крокодил» темы не расходуются.</p>' +
+      '<p><b>Темы не повторяются внутри комнаты.</b> Выпавшая тема помечается использованной и больше не появляется в этой комнате до конца её жизни. В новой комнате колода снова полная, поэтому в разных комнатах темы могут повторяться. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2. В играх «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» и «Кодовые имена» темы не расходуются.</p>' +
       '<p><b>Два факта и ложь.</b></p>' +
       '<ol>' +
       '<li><b>Пишем факты.</b> У каждого есть 3 минуты, чтобы написать о себе три утверждения про Dota 2: два правдивых и одно ложное. Ложное утверждение нужно отметить. Пока не пришлют факты все, свои можно менять.</li>' +
@@ -472,7 +479,22 @@
       '<li><b>Разгадка (20 секунд).</b> Все видят слово, рисунок ведущего, кто угадал, и ленту подсказок. Угадавший получает <b>+2</b>, ведущий — <b>+1</b>. Если время вышло или слово пропустили (ведущий или хост), очков никому. Хост открывает следующее слово сразу, либо через 20 секунд оно сменится само.</li>' +
       '</ol>' +
       '<p><b>Очки в «Dota-крокодиле».</b> Угадал слово — <b>+2</b> угадавшему и <b>+1</b> ведущему. После 5 слов побеждает тот, у кого больше всех очков за игру; при равенстве — ничья. Если игроков остаётся меньше 3, игра отменяется.</p>' +
-      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать. В «Кто я?» задавай вопросы от общего к частному: сначала категория, потом сторона, роль и способности. В «Dota-крокодиле» рисуй узнаваемые детали и не трать время на мелкие штрихи — следи за догадками в ленте.</p>';
+      '<p><b>Дота-квиз.</b></p>' +
+      '<ol>' +
+      '<li><b>Вопросы.</b> В игре 5 вопросов. На каждом показывается описание героя или предмета Dota 2 и 4 варианта ответа: правильный и три приманки из той же категории. Правильный вариант сервер не раскрывает, пока никто не ответил или не вышло время.</li>' +
+      '<li><b>Ответ (25 секунд).</b> Все игроки одновременно выбирают один из четырёх вариантов. Ответ нельзя поменять. Правильный ответ даёт <b>+2</b>, а тот, кто первым прислал верный вариант, получает ещё <b>+1</b> бонусом за скорость.</li>' +
+      '<li><b>Разгадка (20 секунд).</b> Как только ответили все (или вышло время), вопрос сразу раскрывается: видны правильный ответ, кто что выбрал, кто был первым верным и сколько очков получил каждый. Хост открывает следующий вопрос, или через 20 секунд он сменится сам.</li>' +
+      '</ol>' +
+      '<p><b>Очки в «Дота-квизе».</b> Верный ответ — <b>+2</b>, первый верный — ещё <b>+1</b>. Ошибиться или не успеть — 0 очков за вопрос. После 5 вопросов побеждает тот, у кого больше всех очков за игру; при равенстве — ничья. Если игроков остаётся меньше 3, игра отменяется.</p>' +
+      '<p><b>Кодовые имена: Dota 2.</b></p>' +
+      '<ol>' +
+      '<li><b>Команды и поле.</b> Игроки делятся на две команды — Radiant и Dire, в каждой случайный капитан. На поле 5×5 лежат 25 случайных слов Dota 2: у команды, которая ходит первой, 9 своих карточек, у второй — 8, ещё 7 нейтральных и 1 Убийца. Капитаны обеих команд видят ключ-карту (где чьи слова), оперативники — только слова.</li>' +
+      '<li><b>Подсказка капитана (120 секунд).</b> Капитан ходящей команды даёт подсказку строго из одного слова и числа от 1 до 9: слово-ассоциация и сколько своих слов она объединяет. Нельзя называть слова с поля и однокоренные. Пока капитан не дал подсказку, команда не открывает карточки.</li>' +
+      '<li><b>Оперативники (90 секунд).</b> Оперативники ходящей команды по очереди открывают карточки: можно сделать на одну попытку больше, чем назвал капитан. Своя карточка — цвет команды, можно открывать дальше; карточка соперника — она засчитывается сопернику, и ход сразу переходит к нему; нейтральная — ход переходит сопернику; Убийца — команда мгновенно проигрывает. Если в команде только капитан, он открывает карточки сам.</li>' +
+      '<li><b>Конец хода.</b> Команда может добровольно закончить ход после хотя бы одной открытой карточки. Капитан во время отгадывания не подсказывает и сохраняет каменное лицо.</li>' +
+      '<li><b>Победа.</b> Побеждает команда, которая первой откроет все свои карточки, либо та, чьи соперники открыли Убийцу. Каждый игрок победившей команды получает <b>+3</b> очка. Если игроков остаётся меньше 3 или одна из команд опустела, игра отменяется.</li>' +
+      '</ol>' +
+      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать. В «Кто я?» задавай вопросы от общего к частному: сначала категория, потом сторона, роль и способности. В «Dota-крокодиле» рисуй узнаваемые детали и не трать время на мелкие штрихи — следи за догадками в ленте. В «Дота-квизе» читай описание до конца и отвечай быстро: за первый верный ответ дают бонус. В «Кодовых именах» капитан должен связать подсказкой 2–3 своих слова, а оперативники — не открывать всё подряд: иногда лучше вовремя остановиться.</p>';
   }
 
   function handleAction(action, data, formEl) {
@@ -523,7 +545,7 @@
         postAction('/api/settings', { round_seconds: Number(data.seconds) });
         break;
       case 'mode':
-        if (data.mode === 'spy' || data.mode === 'facts' || data.mode === 'whoami' || data.mode === 'croc') postAction('/api/mode', { mode: data.mode });
+        if (data.mode === 'spy' || data.mode === 'facts' || data.mode === 'whoami' || data.mode === 'croc' || data.mode === 'quiz' || data.mode === 'codenames') postAction('/api/mode', { mode: data.mode });
         break;
       case 'facts-submit': {
         var claims = [];
@@ -676,6 +698,58 @@
       case 'croc-next':
         postAction('/api/croc-next', null);
         break;
+      case 'quiz-answer':
+        if (data.option && !(state.room && state.room.you && state.room.you.quiz_answer)) {
+          postAction('/api/quiz-answer', { option_id: data.option });
+        }
+        break;
+      case 'quiz-next':
+        postAction('/api/quiz-next', null);
+        break;
+      case 'codenames-clue': {
+        var cnWordInput = $('cn-clue-word');
+        var cnNumInput = $('cn-clue-number');
+        var cnWord = cnWordInput ? String(cnWordInput.value || '').trim() : '';
+        var cnNumRaw = cnNumInput ? String(cnNumInput.value || '').trim() : '';
+        var cnNum = Number(cnNumRaw);
+        if (!cnWord) {
+          setFormError('cn-clue', 'Напиши подсказку одним словом.');
+          if (cnWordInput) cnWordInput.focus();
+          return;
+        }
+        if (cnWord.split(/\s+/).length !== 1) {
+          setFormError('cn-clue', 'Подсказка должна быть ровно из одного слова.');
+          if (cnWordInput) cnWordInput.focus();
+          return;
+        }
+        if (!/^\d+$/.test(cnNumRaw) || cnNum < 1 || cnNum > 9) {
+          setFormError('cn-clue', 'Число в подсказке — от 1 до 9.');
+          if (cnNumInput) cnNumInput.focus();
+          return;
+        }
+        setFormError('cn-clue', '');
+        postAction('/api/codenames-clue', { word: cnWord, number: cnNum }, 'Подсказка передана', function (ok, res) {
+          if (ok) {
+            state.codenamesClueDraft = null;
+            setFormError('cn-clue', '');
+          } else if (res && res.message) {
+            setFormError('cn-clue', res.message);
+          }
+        });
+        break;
+      }
+      case 'codenames-guess': {
+        var cnIdx = Number(data.index);
+        if (data.index !== undefined && data.index !== null && cnIdx >= 0 && cnIdx % 1 === 0) {
+          postAction('/api/codenames-guess', { index: cnIdx });
+        }
+        break;
+      }
+      case 'codenames-end-turn':
+        if (window.confirm('Закончить ход и передать его соперникам?')) {
+          postAction('/api/codenames-end-turn', null, 'Ход передан соперникам');
+        }
+        break;
       case 'start':
         postAction('/api/start', null);
         break;
@@ -785,13 +859,13 @@
     var themesLeft = info.themes_left != null ? info.themes_left : themeTotal;
     var html = '';
     html += '<section class="hero">';
-    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК · 4 игры</span>';
+    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК · 6 игр</span>';
     html += '<h1 class="hero-title">Кто шпион? <span class="text-radiant">Dota 2</span> <span class="text-dire">edition</span></h1>';
-    html += '<p class="hero-lead">Четыре игры для компании по Dota 2. «Кто шпион?» — все мирные знают тему, а шпион вычисляет её по вашим ответам. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где подвох. «Кто я?» — остальные придумывают и голосуют, кем ты являешься, а ты отгадываешь это вопросами «да/нет». «Dota-крокодил» — ведущий объясняет слово подсказками, а остальные угадывают его в ленте. Играйте с телефонов или ПК в одной комнате.</p>';
+    html += '<p class="hero-lead">Шесть игр для компании по Dota 2. «Кто шпион?» — все мирные знают тему, а шпион вычисляет её по вашим ответам. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где подвох. «Кто я?» — остальные придумывают и голосуют, кем ты являешься, а ты отгадываешь это вопросами «да/нет». «Dota-крокодил» — ведущий рисует слово на доске и подсказывает, а остальные угадывают его в ленте. «Дота-квиз» — все одновременно угадывают героя или предмет по описанию из четырёх вариантов. «Кодовые имена» — две команды, капитаны и поле 5×5 из слов Dota 2: подсказка «слово — число» и открытые карточки. Играйте с телефонов или ПК в одной комнате.</p>';
     html += '</section>';
 
     if (themesLeft <= 0) {
-      html += '<div class="notice home-notice">Все ' + esc(themeTotal) + ' тем из колоды уже сыграны. Добавьте новые темы в колоду, чтобы продолжить игру.</div>';
+      html += '<div class="notice home-notice">В колоде пока нет тем для «Кто шпион?». Добавьте темы в колоду, чтобы эта игра стала доступна.</div>';
     }
 
     html += '<div class="home-grid">';
@@ -800,7 +874,7 @@
     html += '<div class="field"><label for="home-name">Твоё имя</label><input class="input" id="home-name" name="name" maxlength="18" placeholder="Например, Invoker" value="' + esc(prefillName) + '" autocomplete="off" autocapitalize="words"></div>';
     html += '<button type="submit" class="btn primary big wide">Создать комнату</button>';
     html += '<p class="hint error" id="create-err"></p>';
-    html += '<p class="hint">Ты станешь хостом: сможешь выбрать игру, менять длительность обсуждения, начинать голосование и запускать следующий раунд. В колоде ' + esc(themeTotal) + ' тем Dota 2, осталось ' + esc(themesLeft) + ' — они нужны для «Кто шпион?».</p>';
+    html += '<p class="hint">Ты станешь хостом: сможешь выбрать игру, менять длительность обсуждения, начинать голосование и запускать следующий раунд. В колоде ' + esc(themeTotal) + ' тем Dota 2 для «Кто шпион?» — в каждой новой комнате колода полная, поэтому темы могут повторяться в разных комнатах.</p>';
     html += '</form>';
 
     html += '<form class="card home-card" data-action="join" novalidate autocomplete="off">';
@@ -816,7 +890,7 @@
     html += '<div class="home-steps">';
     html += '<div class="step-card"><span class="step-num">1</span><div><b>Создай комнату</b><p>Хост открывает игру на компьютере и получает код из 4 букв.</p></div></div>';
     html += '<div class="step-card"><span class="step-num">2</span><div><b>Позови друзей</b><p>Друзья открывают ссылку или вводят код на телефонах — в той же Wi-Fi сети или по общей ссылке.</p></div></div>';
-    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?», «Два факта и ложь», «Кто я?» или «Dota-крокодил». Очки копятся в комнате.</p></div></div>';
+    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» или «Кодовые имена». Очки копятся в комнате.</p></div></div>';
     html += '</div>';
 
     appEl.innerHTML = html;
@@ -859,7 +933,7 @@
 
     if (room.notice) html += '<div class="notice">' + esc(room.notice) + '</div>';
     if (noThemes) {
-      html += '<div class="notice">Темы закончились: все ' + esc(themesTotal) + ' тем из колоды уже сыграны. Добавьте новые темы в колоду, чтобы продолжить.</div>';
+      html += '<div class="notice">Темы закончились: в этой комнате сыграны все ' + esc(themesTotal) + ' тем колоды. Создайте новую комнату — там колода снова полная, — или выберите другую игру.</div>';
     }
 
     html += '<div class="room-grid">';
@@ -876,7 +950,7 @@
 
     html += '<section class="card lobby-card">';
     html += '<div><div class="field-label">Игра</div><div class="seg seg-mode">';
-    [['spy', 'Кто шпион?'], ['facts', 'Два факта и ложь'], ['whoami', 'Кто я?'], ['croc', 'Dota-крокодил']].forEach(function (m) {
+    [['spy', 'Кто шпион?'], ['facts', 'Два факта и ложь'], ['whoami', 'Кто я?'], ['croc', 'Dota-крокодил'], ['quiz', 'Дота-квиз'], ['codenames', 'Кодовые имена']].forEach(function (m) {
       var active = room.mode === m[0] ? ' active' : '';
       html += '<button type="button" class="seg-btn' + active + '" data-action="mode" data-mode="' + m[0] + '"' + (isHost ? '' : ' disabled') + '>' + m[1] + '</button>';
     });
@@ -887,7 +961,9 @@
     var isFacts = room.mode === 'facts';
     var isWhoami = room.mode === 'whoami';
     var isCroc = room.mode === 'croc';
-    var isCustom = isFacts || isWhoami || isCroc;
+    var isQuiz = room.mode === 'quiz';
+    var isCodenames = room.mode === 'codenames';
+    var isCustom = isFacts || isWhoami || isCroc || isQuiz || isCodenames;
     var isTeamGame = isCustom;
     if (!isCustom) {
       html += '<div><div class="field-label">Длительность обсуждения</div><div class="seg">';
@@ -909,7 +985,7 @@
       if (!enoughPlayers) {
         html += '<p class="hint">Кнопка станет активной, когда наберётся ' + esc(room.min_players) + ' игрока.</p>';
       } else if (!isCustom && noThemes) {
-        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы. В «Два факта и ложь», «Кто я?» и «Dota-крокодиле» темы не нужны.</p>';
+        html += '<p class="hint">Старт «Кто шпион?» недоступен: в этой комнате сыграны все темы. Создайте новую комнату (там колода полная) или выберите другую игру — в «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» и «Кодовые имена» темы не нужны.</p>';
       }
     } else {
       var waitText = isCustom ? 'Ждём, пока хост начнёт игру. Пока можно повторить правила.' : 'Ждём, пока хост начнёт раунд. Пока можно повторить правила.';
@@ -917,28 +993,42 @@
     }
 
     if (isFacts) {
-      html += '<p class="hint">Игра «Два факта и ложь»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<p class="hint">Игра «Два факта и ложь»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, в этой комнате осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
       html += '<div class="mini-rules">';
       html += '<div><b>1.</b> Каждый пишет о себе три утверждения про Dota 2: два правдивых и одно ложное — и тайно отмечает, где ложь. На это 3 минуты.</div>';
       html += '<div><b>2.</b> Авторы по очереди показывают свои тройки. Остальные за 45 секунд угадывают, какое утверждение ложное; можно передумать, пока не ответят все.</div>';
       html += '<div><b>3.</b> Угадал ложь — +1. Автор получает +1 за каждого, кто поверил в его ложь. После всех карточек побеждает тот, у кого больше всех очков за игру.</div>';
       html += '</div>';
     } else if (isWhoami) {
-      html += '<p class="hint">Игра «Кто я?»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<p class="hint">Игра «Кто я?»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, в этой комнате осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
       html += '<div class="mini-rules">';
       html += '<div><b>1.</b> Случайный игрок становится отгадывающим — он не знает, кем является. Остальные за 90 секунд присылают по одному варианту, кем он может быть: герой, предмет, кто угодно из Dota 2.</div>';
       html += '<div><b>2.</b> Все, кроме отгадывающего, за 45 секунд голосуют, какой вариант станет загаданным. Отгадывающий не видит голосов и выбранного варианта — только список.</div>';
       html += '<div><b>3.</b> Отгадывающий спрашивает «да/нет» и в конце выбирает вариант. Угадал — +3 очка ему. Не угадал или не успел — по +1 каждому из остальных.</div>';
       html += '</div>';
     } else if (isCroc) {
-      html += '<p class="hint">Игра «Dota-крокодил»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<p class="hint">Игра «Dota-крокодил»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, в этой комнате осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
       html += '<div class="mini-rules">';
       html += '<div><b>1.</b> В игре 5 случайных слов из колоды «Крокодила»: герои, предметы, способности, крипы, объекты карты, руны, варды, нейтральные артефакты и сценки. Ведущие сменяются по кругу.</div>';
-      html += '<div><b>2.</b> Ведущий видит слово, а остальные — нет. Он пишет подсказки в общую ленту (90 секунд), не называя слово и однокоренные. Остальные пишут догадки в ленту.</div>';
+      html += '<div><b>2.</b> Ведущий видит слово, а остальные — нет. Он рисует слово на общей доске (90 секунд) или пишет подсказки в ленту, не называя слово и однокоренные. Остальные пишут догадки в ленту.</div>';
       html += '<div><b>3.</b> Первое верное совпадение закрывает ход: +2 угадавшему и +1 ведущему. Время вышло или слово пропустили — без очков. После 5 слов побеждает тот, у кого больше всех очков за игру.</div>';
       html += '</div>';
+    } else if (isQuiz) {
+      html += '<p class="hint">Игра «Дота-квиз»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, в этой комнате осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<div class="mini-rules">';
+      html += '<div><b>1.</b> В игре 5 вопросов. На каждом — описание героя или предмета Dota 2 и 4 варианта ответа: правильный и три приманки из той же категории.</div>';
+      html += '<div><b>2.</b> Все одновременно выбирают вариант (25 секунд). Ответ нельзя поменять. Верный ответ даёт +2, а первый верно ответивший получает ещё +1 за скорость.</div>';
+      html += '<div><b>3.</b> Когда ответили все, вопрос раскрывается: видно правильный ответ, кто что выбрал и очки. После 5 вопросов побеждает тот, у кого больше всех очков за игру.</div>';
+      html += '</div>';
+    } else if (isCodenames) {
+      html += '<p class="hint">Игра «Кодовые имена: Dota 2»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, в этой комнате осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<div class="mini-rules">';
+      html += '<div><b>1.</b> Игроки делятся на две команды — Radiant и Dire, в каждой случайный капитан. На поле 5×5: у ходящей первой команды 9 своих карточек, у второй — 8, ещё 7 нейтральных и 1 Убийца. Ключ-карту видят только капитаны.</div>';
+      html += '<div><b>2.</b> Капитан ходящей команды даёт подсказку «одно слово — число» (нельзя слова с поля и однокоренные). Оперативники открывают карточки: можно на одну попытку больше, чем названо. Своя — продолжаем, чужая или нейтральная — ход переходит сопернику, Убийца — мгновенное поражение.</div>';
+      html += '<div><b>3.</b> После хотя бы одной открытой карточки ход можно закончить добровольно. Побеждает команда, первой открывшая все свои карточки (или если соперник открыл Убийцу); каждый победитель получает +3 очка. Если в команде один игрок — капитан открывает карточки сам.</div>';
+      html += '</div>';
     } else {
-      html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось: <b>' + esc(themesLeft) + '</b>. Использованные темы не возвращаются.</p>';
+      html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось в этой комнате: <b>' + esc(themesLeft) + '</b>. Внутри комнаты темы не повторяются, а в новой комнате колода снова полная.</p>';
       html += '<div class="mini-rules">';
       html += '<div><b>1.</b> Все мирные видят одну тему, а шпион — нет. Он знает только, что он шпион.</div>';
       html += '<div><b>2.</b> Задавайте вопросы по кругу. Первый спрашивающий выбирается случайно — шпион тоже может им стать, но чуть реже.</div>';
@@ -1553,7 +1643,7 @@
     }
     html += '</div>';
     if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
-    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?» или «Два факта и ложь».</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» или «Кодовые имена».</p>';
     html += '</section>';
 
     html += '<section class="card facts-summary-card">';
@@ -1854,7 +1944,7 @@
     }
     html += '</div>';
     if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
-    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь» или «Кто я?».</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» или «Кодовые имена».</p>';
     html += '</section>';
 
     html += '<section class="card whoami-summary-card">';
@@ -2470,7 +2560,7 @@
     }
     html += '</div>';
     if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
-    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь», «Кто я?» или «Dota-крокодил».</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» или «Кодовые имена».</p>';
     html += '</section>';
 
     html += '<section class="card croc-summary-card">';
@@ -2512,6 +2602,484 @@
   }
 
   // ------------------------------------------------------------------ //
+  //  «Дота-квиз»: вопрос, разгадка, итоги                               //
+  // ------------------------------------------------------------------ //
+
+  function quizOptionLetter(i) {
+    return 'ABCD'.charAt(i) || String(i + 1);
+  }
+
+  function renderQuizQuestion(room) {
+    var you = room.you;
+    var total = room.quiz_total || 5;
+    var number = room.quiz_number || 1;
+    var options = room.quiz_options || [];
+    var chosen = you.quiz_answer;
+    var hasChoice = chosen !== null && chosen !== undefined;
+    var totalPlayers = room.quiz_participants_total || room.players.length;
+    var answeredIds = room.quiz_answered_ids || [];
+    var answered = room.quiz_answered_count || 0;
+    var pct = totalPlayers ? Math.round((answered / totalPlayers) * 100) : 0;
+
+    var html = gameHead(room, 'Дота-квиз · Вопрос ' + number + ' из ' + total, 'quiz');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card quiz-card">';
+    html += '<div class="vote-head"><div><div class="eyebrow">Вопрос ' + esc(number) + ' из ' + esc(total) + ' · ' + esc(room.quiz_category_label || 'Dota 2') + '</div><h2>Угадай по описанию</h2><p class="hint">' + (hasChoice ? 'Ответ принят и зафиксирован. Ждём остальных — правильный вариант откроется, когда ответят все или выйдет время.' : 'Выбери один из четырёх вариантов. Ответ нельзя поменять: за верный +2, а первый верный получит ещё +1 за скорость.') + '</p></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на ответ</div></div></div>';
+    html += '<div class="quiz-desc-wrap"><span class="tag quiz-cat">' + esc(room.quiz_category_label || 'Dota 2') + '</span><div class="quiz-desc">' + esc(room.quiz_description || '') + '</div></div>';
+    html += '<div class="quiz-options">';
+    options.forEach(function (o, i) {
+      var selected = hasChoice && o.id === chosen;
+      var cls = 'quiz-option' + (selected ? ' selected' : '');
+      html += '<button type="button" class="' + cls + '" data-action="quiz-answer" data-option="' + esc(o.id) + '"' + (hasChoice ? ' disabled' : '') + '>';
+      html += '<span class="quiz-opt-key">' + quizOptionLetter(i) + '</span>';
+      html += '<span class="quiz-opt-name">' + esc(o.name) + '</span>';
+      html += '<span class="quiz-opt-mark">' + (selected ? 'твой выбор' : (hasChoice ? '' : 'выбрать')) + '</span>';
+      html += '</button>';
+    });
+    html += '</div>';
+    html += '<div class="vote-progress quiz-progress"><span>Ответили: <b>' + esc(answered) + ' из ' + esc(totalPlayers) + '</b></span><span class="bar"><span class="bar-fill" style="width:' + pct + '%"></span></span></div>';
+    html += '</section>';
+    html += '<section class="card tip-card"><b>Как отвечать</b><p>Читай описание до конца: в нём могут быть способности, роли или особенности предмета. Если сомневаешься — вспомни, кому из героев или какой вещи это точно подходит. Быстрый верный ответ приносит бонус +1.</p></section>';
+    html += '</div>';
+    html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(totalPlayers) + '</span></h2></div>' +
+      playersListHtml(room, { showVoted: true, votedIds: answeredIds }) +
+      '<div class="legend"><span class="voted-mark">✓</span> уже ответил(а) · правильный ответ скрыт до разгадки</div></aside>';
+    html += '</div>';
+    return html;
+  }
+
+  function renderQuizReveal(room) {
+    var you = room.you;
+    var isHost = you.is_host;
+    var total = room.quiz_total || 5;
+    var number = room.quiz_number || 1;
+    var isLast = number >= total;
+    var options = room.quiz_options || [];
+    var correctId = room.quiz_correct_id;
+    var answers = room.quiz_answers || [];
+    var timedOut = !!room.quiz_timed_out;
+    var firstName = room.quiz_first_correct_name;
+    var answeredIds = room.quiz_answered_ids || [];
+    var correctCount = 0;
+    answers.forEach(function (a) { if (a.correct) correctCount++; });
+
+    var html = gameHead(room, 'Дота-квиз · Разгадка ' + number + ' из ' + total, 'radiant');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card quiz-card quiz-reveal-card">';
+    html += '<div class="vote-head"><div><div class="eyebrow">Разгадка · вопрос ' + esc(number) + ' из ' + esc(total) + ' · ' + esc(room.quiz_category_label || 'Dota 2') + '</div><h2>Правильный ответ: <span class="quiz-correct">' + esc(room.quiz_correct_name || '—') + '</span></h2></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">' + (isHost ? 'до автоперехода' : 'до след. вопроса') + '</div></div></div>';
+    html += '<div class="quiz-desc-wrap"><div class="quiz-desc small">' + esc(room.quiz_description || '') + '</div></div>';
+    html += '<div class="quiz-options reveal">';
+    options.forEach(function (o, i) {
+      var correct = o.id === correctId;
+      var picks = answers.filter(function (a) { return a.option_id === o.id; });
+      var cls = 'quiz-option static' + (correct ? ' is-correct' : '') + (!correct && picks.length ? ' is-wrong' : '');
+      html += '<div class="' + cls + '">';
+      html += '<span class="quiz-opt-key">' + quizOptionLetter(i) + '</span>';
+      html += '<div class="quiz-opt-body"><div class="quiz-opt-name">' + esc(o.name) + '</div>';
+      if (picks.length) {
+        html += '<div class="votes-wrap quiz-picks">';
+        picks.forEach(function (a) {
+          if (correct) {
+            html += '<span class="vote-chip judge-yes">' + esc(a.player_name) + ' <span class="arrow">→</span> <span class="target">' + (a.points ? '+' + esc(a.points) : 'верно, 0') + '</span></span>';
+          } else {
+            html += '<span class="vote-chip judge-no">' + esc(a.player_name) + ' <span class="arrow">→</span> <span class="target">мимо</span></span>';
+          }
+        });
+        html += '</div>';
+      } else if (correct) {
+        html += '<div class="claim-none">Никто не выбрал этот вариант.</div>';
+      }
+      html += '</div>';
+      html += '<span class="quiz-opt-mark' + (correct ? ' correct' : '') + '">' + (correct ? 'правильный ответ' : '') + '</span>';
+      html += '</div>';
+    });
+    html += '</div>';
+    html += '<div class="quiz-reveal-notes">';
+    if (timedOut) html += '<span class="tag bad">время вышло — ответили не все</span>';
+    if (firstName) html += '<span class="tag ok">первым(ой) верно: ' + esc(firstName) + ' · +1 за скорость</span>';
+    else if (correctCount === 0) html += '<span class="tag neutral">верно не ответил никто</span>';
+    html += '</div>';
+    html += '<div class="quiz-actions">';
+    if (isHost) {
+      html += '<button type="button" class="btn primary big" data-action="quiz-next">' + (isLast ? 'Показать итоги' : 'Следующий вопрос') + '</button>';
+    } else {
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ждём, пока хост откроет ' + (isLast ? 'итоги' : 'следующий вопрос') + '. Через 20 секунд всё переключится само.</span></div>';
+    }
+    html += '</div>';
+    html += '<p class="hint game-note">Верный ответ: +2 (первому верно ответившему — +3 с бонусом за скорость).</p>';
+    html += '</section>';
+    html += '</div>';
+    html += '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(room.players.length) + '</span></h2></div>' +
+      playersListHtml(room, { showVoted: true, votedIds: answeredIds }) +
+      '<div class="legend"><span class="voted-mark">✓</span> уже ответил(а)</div></aside>';
+    html += '</div>';
+    return html;
+  }
+
+  function renderQuizResult(room) {
+    var you = room.you;
+    var isHost = you.is_host;
+    var winner = null;
+    room.players.forEach(function (p) { if (p.id === room.quiz_winner_id) winner = p; });
+    var summary = room.quiz_summary || [];
+    var plus = {};
+    (room.round_points || []).forEach(function (r) { plus[r.id] = r.points; });
+
+    var html = gameHead(room, 'Дота-квиз · Итоги', winner ? 'radiant' : '');
+    html += '<section class="result-hero ' + (winner ? 'facts' : 'neutral') + '">';
+    html += '<div class="result-kicker">Игра ' + esc(room.round_number) + ' · Дота-квиз</div>';
+    html += '<h1>' + (winner ? 'Победил ' + esc(winner.name) + '!' : 'Ничья!') + '</h1>';
+    html += '<p>' + esc(room.result_reason) + '</p>';
+    html += '</section>';
+
+    html += '<div class="result-grid">';
+    var sorted = room.players.slice().sort(function (a, b) { return b.score - a.score; });
+    html += '<section class="card score-card">';
+    html += '<div class="card-head"><h2>Счёт</h2><span class="count">за все игры</span></div>';
+    html += '<ul class="score-list">';
+    sorted.forEach(function (p) {
+      var won = p.id === room.quiz_winner_id;
+      html += '<li class="score-item' + (won ? ' is-winner' : '') + '">';
+      html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
+      html += '<span class="player-name">' + esc(p.name);
+      if (p.id === you.id) html += '<span class="you-tag">Ты</span>';
+      if (p.is_host) html += '<span class="host-tag">Хост</span>';
+      if (won) html += '<span class="winner-tag">победитель</span>';
+      html += '</span>';
+      if (plus[p.id]) html += '<span class="score-plus">+' + esc(plus[p.id]) + ' за игру</span>';
+      html += '<span class="score-total">' + esc(p.score) + ' ★</span>';
+      html += '</li>';
+    });
+    html += '</ul>';
+    var enoughPlayers = room.players.length >= room.min_players;
+    html += '<div class="result-actions">';
+    if (isHost) {
+      html += '<button type="button" class="btn primary big" data-action="start"' + (enoughPlayers ? '' : ' disabled') + '>Играть ещё</button>';
+      html += '<button type="button" class="btn secondary" data-action="to-lobby">В лобби</button>';
+    } else {
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока хост запустит новую игру или сменит её в лобби.</span></div>';
+    }
+    html += '</div>';
+    if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» или «Кодовые имена».</p>';
+    html += '</section>';
+
+    html += '<section class="card quiz-summary-card">';
+    html += '<div class="card-head"><h2>Как отвечали</h2><span class="count">' + esc(summary.length) + ' вопр.</span></div>';
+    if (!summary.length) {
+      html += '<p class="hint">' + esc(room.result_reason) + '</p>';
+    } else {
+      html += '<ul class="quiz-summary">';
+      summary.forEach(function (q) {
+        html += '<li class="quiz-summary-item">';
+        html += '<div class="quiz-summary-head"><span class="fact-num">' + esc(q.number) + '</span><div class="quiz-summary-title"><div class="quiz-summary-correct">' + esc(q.correct_name) + '</div><div class="quiz-summary-meta"><span class="tag neutral">' + esc(q.category_label) + '</span>';
+        if (q.timed_out) html += '<span class="tag bad">время вышло</span>';
+        if (q.first_correct_name) html += '<span class="tag ok">первым(ой) верно: ' + esc(q.first_correct_name) + '</span>';
+        html += '</div></div></div>';
+        html += '<div class="quiz-summary-desc">' + esc(q.description) + '</div>';
+        html += '<div class="quiz-summary-answers">';
+        var answers = q.answers || [];
+        if (!answers.length) html += '<span class="hint">Нет данных об ответах.</span>';
+        answers.forEach(function (a) {
+          var cls = a.correct ? 'judge-yes' : (a.option_id ? 'judge-no' : '');
+          html += '<span class="vote-chip ' + cls + '">' + esc(a.player_name) + ' <span class="arrow">→</span> <span class="target">' + (a.option_name ? esc(a.option_name) : 'не ответил(а)') + '</span>' + (a.points ? ' <b>+' + esc(a.points) + '</b>' : '') + '</span>';
+        });
+        html += '</div></li>';
+      });
+      html += '</ul>';
+    }
+    html += '</section>';
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
+  //  «Кодовые имена: Dota 2»: подсказка, отгадывание, итоги            //
+  // ------------------------------------------------------------------ //
+
+  function cnTeamLabel(team) {
+    return team === 'radiant' ? 'Radiant' : (team === 'dire' ? 'Dire' : '—');
+  }
+
+  function cnTeamClass(team) {
+    return team === 'radiant' ? 'radiant' : (team === 'dire' ? 'dire' : 'neutral');
+  }
+
+  function cnOwnerLabel(owner) {
+    if (owner === 'radiant') return 'Radiant';
+    if (owner === 'dire') return 'Dire';
+    if (owner === 'neutral') return 'нейтральная';
+    if (owner === 'assassin') return 'Убийца';
+    return '';
+  }
+
+  function cnClueKey(room) {
+    if (!room) return '';
+    return room.code + ':' + room.round_number + ':' + (room.phase || '') + ':' + (room.codenames_log ? room.codenames_log.length : 0);
+  }
+
+  function cnTeamsHtml(room) {
+    var teams = room.codenames_teams || {};
+    var rem = room.codenames_remaining || {};
+    var turn = room.codenames_turn_team;
+    var html = '<div class="cn-teams">';
+    ['radiant', 'dire'].forEach(function (team) {
+      var members = teams[team] || [];
+      var cls = 'cn-team ' + team + (team === turn ? ' is-turn' : '');
+      html += '<div class="' + cls + '"><div class="cn-team-head"><span class="cn-team-name">' + cnTeamLabel(team) + '</span>';
+      if (team === turn) html += '<span class="tag ok">ходит</span>';
+      html += '<span class="cn-team-left">осталось: <b>' + esc(rem[team] != null ? rem[team] : 0) + '</b></span></div>';
+      html += '<div class="cn-team-members">';
+      members.forEach(function (m) {
+        html += '<span class="cn-member' + (m.is_captain ? ' is-captain' : '') + (m.id === room.you.id ? ' is-you' : '') + '">' + esc(m.name) + (m.is_captain ? ' <b>капитан</b>' : '') + '</span>';
+      });
+      html += '</div></div>';
+    });
+    html += '</div>';
+    return html;
+  }
+
+  function cnBoardHtml(room, interactive) {
+    var you = room.you;
+    var canGuess = !!interactive && !!you.codenames_can_guess;
+    var board = room.codenames_board || [];
+    var html = '<div class="cn-board' + (canGuess ? ' is-interactive' : '') + '">';
+    board.forEach(function (card) {
+      var showOwner = card.owner !== null && card.owner !== undefined;
+      var cls = 'cn-card ' + (showOwner ? 'cn-owner-' + card.owner : 'cn-hidden');
+      if (card.revealed) cls += ' is-revealed';
+      if (canGuess && !card.revealed) cls += ' is-clickable';
+      var clickable = canGuess && !card.revealed;
+      html += clickable
+        ? '<button type="button" class="' + cls + '" data-action="codenames-guess" data-index="' + esc(card.index) + '">'
+        : '<div class="' + cls + '">';
+      html += '<span class="cn-card-word">' + esc(card.word) + '</span>';
+      if (showOwner) html += '<span class="cn-card-owner">' + esc(cnOwnerLabel(card.owner)) + '</span>';
+      if (clickable) html += '<span class="cn-card-mark">открыть</span>';
+      else if (card.revealed) html += '<span class="cn-card-mark">открыта</span>';
+      html += clickable ? '</button>' : '</div>';
+    });
+    html += '</div>';
+    return html;
+  }
+
+  function cnLegendHtml(room) {
+    var isCap = !!room.you.codenames_is_captain;
+    var html = '<div class="cn-legend">';
+    html += '<span class="cn-leg"><span class="cn-dot cn-owner-radiant"></span>Radiant</span>';
+    html += '<span class="cn-leg"><span class="cn-dot cn-owner-dire"></span>Dire</span>';
+    html += '<span class="cn-leg"><span class="cn-dot cn-owner-neutral"></span>нейтральная</span>';
+    html += '<span class="cn-leg"><span class="cn-dot cn-owner-assassin"></span>Убийца</span>';
+    var note = room.phase === 'result'
+      ? 'В итогах ключ-карта открыта всем.'
+      : (isCap ? 'Ты капитан и видишь ключ-карту.' : 'Ты оперативник: цвета скрыты, пока карточка не открыта.');
+    html += '<span class="cn-legend-note">' + note + '</span>';
+    html += '</div>';
+    return html;
+  }
+
+  function cnLogHtml(room) {
+    var log = room.codenames_log || [];
+    if (!log.length) return '<p class="hint">Ходов ещё не было — всё только начинается.</p>';
+    var reasons = {
+      neutral: 'нейтральная карточка',
+      opponent_card: 'карточка соперника',
+      limit: 'попытки кончились',
+      voluntary: 'команда закончила ход',
+      clue_timeout: 'время на подсказку вышло',
+      guess_timeout: 'время на отгадывание вышло'
+    };
+    var items = log.slice(-14).reverse();
+    var html = '<ul class="cn-log">';
+    items.forEach(function (e) {
+      var cls = 'cn-log-item';
+      var text = '';
+      if (e.type === 'clue') {
+        cls += ' is-clue';
+        text = '<b>' + esc(e.captain_name) + '</b> <span class="cn-log-team ' + cnTeamClass(e.team) + '">' + cnTeamLabel(e.team) + '</span> даёт подсказку: «<b>' + esc(e.word) + ' — ' + esc(e.number) + '</b>»';
+      } else if (e.type === 'guess') {
+        cls += ' is-guess';
+        text = '<b>' + esc(e.player_name) + '</b> открыл(а) «' + esc(e.word) + '» — <span class="cn-log-owner cn-owner-text-' + esc(e.owner) + '">' + esc(cnOwnerLabel(e.owner)) + '</span>';
+      } else if (e.type === 'turn_end') {
+        cls += ' is-end';
+        text = 'Ход команды <span class="cn-log-team ' + cnTeamClass(e.team) + '">' + cnTeamLabel(e.team) + '</span> завершён: ' + esc(reasons[e.reason] || e.reason);
+      }
+      html += '<li class="' + cls + '">' + text + '</li>';
+    });
+    html += '</ul>';
+    return html;
+  }
+
+  function cnPlayerSub(room, p) {
+    var team = null;
+    var isCap = false;
+    var teams = room.codenames_teams || {};
+    ['radiant', 'dire'].forEach(function (t) {
+      (teams[t] || []).forEach(function (m) {
+        if (m.id === p.id) { team = t; isCap = !!m.is_captain; }
+      });
+    });
+    if (!team) return '';
+    return '<span class="cn-sub-team ' + team + '">' + cnTeamLabel(team) + (isCap ? ' · капитан' : ' · оперативник') + '</span>';
+  }
+
+  function cnAsideHtml(room) {
+    return '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(room.players.length) + '</span></h2></div>' +
+      playersListHtml(room, { subHtml: function (p) { return cnPlayerSub(room, p); } }) +
+      '<div class="legend"><span>★</span> очки за все игры</div></aside>';
+  }
+
+  function renderCodenamesClue(room) {
+    var you = room.you;
+    var turn = room.codenames_turn_team;
+    var turnLabel = cnTeamLabel(turn);
+    var caps = room.codenames_captains || {};
+    var cap = caps[turn] || null;
+    var clueMax = (room.codenames_constraints && room.codenames_constraints.clue_max_len) || 40;
+    var draft = state.codenamesClueDraft;
+    var draftWord = draft ? draft.word : '';
+    var draftNumber = draft && draft.number ? draft.number : '2';
+
+    var html = gameHead(room, 'Кодовые имена · Подсказка', cnTeamClass(turn) === 'neutral' ? '' : cnTeamClass(turn));
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card cn-main-card">';
+    html += '<div class="vote-head"><div><div class="eyebrow">Ход команды ' + esc(turnLabel) + ' · подсказка</div><h2>' + (you.codenames_can_clue ? 'Ты капитан — дай подсказку' : 'Капитан придумывает подсказку') + '</h2></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на подсказку</div></div></div>';
+    html += cnTeamsHtml(room);
+    if (you.codenames_can_clue) {
+      html += '<form class="cn-clue-form" data-action="codenames-clue" novalidate autocomplete="off">';
+      html += '<div class="cn-clue-row">';
+      html += '<div class="field cn-clue-word-field"><label for="cn-clue-word">Подсказка · одно слово</label><input class="input" id="cn-clue-word" name="word" maxlength="' + esc(clueMax) + '" placeholder="Например: Вода" value="' + esc(draftWord) + '" autocapitalize="off"></div>';
+      html += '<div class="field cn-clue-num-field"><label for="cn-clue-number">Число</label><input class="input" id="cn-clue-number" name="number" type="number" inputmode="numeric" min="1" max="9" step="1" value="' + esc(draftNumber) + '"></div>';
+      html += '</div>';
+      html += '<button type="submit" class="btn primary big wide">Дать подсказку</button>';
+      html += '<p class="hint error" id="cn-clue-err"></p>';
+      html += '<p class="hint">Подсказка — строго одно слово и число от 1 до 9. Нельзя называть слова с поля и однокоренные. Например: «Холод — 2». Число — сколько своих слов объединяет подсказка; оперативники смогут открыть на одну карточку больше.</p>';
+      html += '</form>';
+    } else if (you.codenames_is_captain) {
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Сейчас подсказку даёт капитан команды ' + esc(turnLabel) + (cap ? ' — ' + esc(cap.name) : '') + '. Ждём его ход; ключ-карта у тебя перед глазами.</span></div>';
+    } else {
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Капитан твоей команды ' + (cap ? '<b>' + esc(cap.name) + '</b> ' : '') + 'придумывает подсказку. Потом вы с оперативниками будете открывать карточки.</span></div>';
+    }
+    html += '<div class="cn-board-block"><div class="cn-board-title"><b>Поле 5×5</b><span>25 слов Dota 2</span></div>';
+    html += cnBoardHtml(room, false);
+    html += cnLegendHtml(room);
+    html += '</div>';
+    html += '<div class="cn-log-block"><div class="cn-board-title"><b>Ход игры</b><span>видят все</span></div>' + cnLogHtml(room) + '</div>';
+    html += '</section>';
+    html += '</div>';
+    html += cnAsideHtml(room);
+    html += '</div>';
+    return html;
+  }
+
+  function renderCodenamesGuess(room) {
+    var you = room.you;
+    var turn = room.codenames_turn_team;
+    var turnLabel = cnTeamLabel(turn);
+    var caps = room.codenames_captains || {};
+    var clueWord = room.codenames_clue_word || '—';
+    var clueNumber = room.codenames_clue_number || 0;
+    var left = room.codenames_guesses_left || 0;
+    var made = room.codenames_turn_guesses || 0;
+    var cap = caps[turn] || null;
+
+    var html = gameHead(room, 'Кодовые имена · Отгадывание', cnTeamClass(turn) === 'neutral' ? '' : cnTeamClass(turn));
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card cn-main-card">';
+    html += '<div class="vote-head"><div><div class="eyebrow">Ход команды ' + esc(turnLabel) + ' · оперативники</div><h2>Подсказка: <span class="cn-clue-badge">' + esc(clueWord) + ' — ' + esc(clueNumber) + '</span></h2></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на отгадывание</div></div></div>';
+    html += cnTeamsHtml(room);
+    html += '<div class="cn-clue-info"><span>Открыто в этом ходу: <b>' + esc(made) + '</b></span><span>Осталось попыток: <b>' + esc(left) + '</b></span><span>Подсказку дал(а): <b>' + esc(cap ? cap.name : '—') + '</b></span></div>';
+    if (you.codenames_can_guess) {
+      html += '<p class="hint cn-turn-hint"><b>Твой ход!</b> Открывай карточки на поле. Своя карточка — можно продолжать; чужая или нейтральная — ход перейдёт сопернику; Убийца — сразу поражение. Попыток осталось: <b>' + esc(left) + '</b>.</p>';
+      if (you.codenames_can_end_turn) {
+        html += '<div class="cn-end-row"><button type="button" class="btn secondary" data-action="codenames-end-turn">Закончить ход</button><span class="hint">Можно остановиться после хотя бы одной открытой карточки.</span></div>';
+      } else {
+        html += '<p class="hint">Сначала открой хотя бы одну карточку — после этого можно будет добровольно закончить ход.</p>';
+      }
+    } else if (you.codenames_is_captain) {
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ты капитан — сохраняй каменное лицо и не подсказывай оперативникам. Открыть карточки могут только они.</span></div>';
+    } else {
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Сейчас оперативники команды ' + esc(turnLabel) + ' открывают карточки. Дождись своего хода.</span></div>';
+    }
+    html += '<div class="cn-board-block"><div class="cn-board-title"><b>Поле 5×5</b><span>' + (you.codenames_can_guess ? 'нажимай на карточки' : 'карточки открывают оперативники ходящей команды') + '</span></div>';
+    html += cnBoardHtml(room, true);
+    html += cnLegendHtml(room);
+    html += '</div>';
+    html += '<div class="cn-log-block"><div class="cn-board-title"><b>Ход игры</b><span>видят все</span></div>' + cnLogHtml(room) + '</div>';
+    html += '</section>';
+    html += '</div>';
+    html += cnAsideHtml(room);
+    html += '</div>';
+    return html;
+  }
+
+  function renderCodenamesResult(room) {
+    var you = room.you;
+    var isHost = you.is_host;
+    var winTeam = room.codenames_winner_team || room.winner;
+    var winLabel = cnTeamLabel(winTeam);
+    var winClass = cnTeamClass(winTeam);
+    var summaryLog = room.codenames_log || [];
+
+    var html = gameHead(room, 'Кодовые имена · Итоги', winClass === 'neutral' ? '' : winClass);
+    html += '<section class="result-hero ' + winClass + '">';
+    html += '<div class="result-kicker">Игра ' + esc(room.round_number) + ' · Кодовые имена: Dota 2</div>';
+    html += '<h1>Победа команды ' + esc(winLabel) + '!</h1>';
+    html += '<p>' + esc(room.result_reason) + '</p>';
+    html += '</section>';
+
+    html += '<div class="result-grid">';
+    var plus = {};
+    (room.round_points || []).forEach(function (r) { plus[r.id] = r.points; });
+    var winners = {};
+    (((room.codenames_teams || {})[winTeam]) || []).forEach(function (m) { winners[m.id] = true; });
+    var sorted = room.players.slice().sort(function (a, b) { return b.score - a.score; });
+    html += '<section class="card score-card">';
+    html += '<div class="card-head"><h2>Счёт</h2><span class="count">за все игры</span></div>';
+    html += '<ul class="score-list">';
+    sorted.forEach(function (p) {
+      var won = !!winners[p.id];
+      html += '<li class="score-item' + (won ? ' is-winner' : '') + '">';
+      html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
+      html += '<span class="player-name">' + esc(p.name);
+      if (p.id === you.id) html += '<span class="you-tag">Ты</span>';
+      if (p.is_host) html += '<span class="host-tag">Хост</span>';
+      if (won) html += '<span class="winner-tag">победитель</span>';
+      html += '</span>';
+      if (plus[p.id]) html += '<span class="score-plus">+' + esc(plus[p.id]) + ' за игру</span>';
+      html += '<span class="score-total">' + esc(p.score) + ' ★</span>';
+      html += '</li>';
+    });
+    html += '</ul>';
+    var enoughPlayers = room.players.length >= room.min_players;
+    html += '<div class="result-actions">';
+    if (isHost) {
+      html += '<button type="button" class="btn primary big" data-action="start"' + (enoughPlayers ? '' : ' disabled') + '>Играть ещё</button>';
+      html += '<button type="button" class="btn secondary" data-action="to-lobby">В лобби</button>';
+    } else {
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока хост запустит новую игру или сменит её в лобби.</span></div>';
+    }
+    html += '</div>';
+    if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» или «Кодовые имена».</p>';
+    html += '</section>';
+
+    html += '<section class="card cn-result-card">';
+    html += '<div class="card-head"><h2>Поле и команды</h2><span class="count">' + esc((room.codenames_board || []).length) + ' карточек</span></div>';
+    html += cnTeamsHtml(room);
+    html += cnBoardHtml(room, false);
+    html += cnLegendHtml(room);
+    html += '<div class="cn-log-block"><div class="cn-board-title"><b>Ход игры</b><span>' + esc(summaryLog.length) + ' событий</span></div>' + cnLogHtml(room) + '</div>';
+    html += '</section>';
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
   //  Отрисовка и таймер                                                 //
   // ------------------------------------------------------------------ //
 
@@ -2533,10 +3101,16 @@
       case 'whoami_guess': html = renderWhoamiGuess(room); break;
       case 'croc_clue': html = renderCrocClue(room); break;
       case 'croc_reveal': html = renderCrocReveal(room); break;
+      case 'quiz_question': html = renderQuizQuestion(room); break;
+      case 'quiz_reveal': html = renderQuizReveal(room); break;
+      case 'codenames_clue': html = renderCodenamesClue(room); break;
+      case 'codenames_guess': html = renderCodenamesGuess(room); break;
       case 'result':
         html = room.mode === 'facts' ? renderFactsResult(room)
           : room.mode === 'whoami' ? renderWhoamiResult(room)
           : room.mode === 'croc' ? renderCrocResult(room)
+          : room.mode === 'quiz' ? renderQuizResult(room)
+          : room.mode === 'codenames' ? renderCodenamesResult(room)
           : renderResult(room);
         break;
       default:
@@ -2639,6 +3213,12 @@
         state.crocClueDraft = { key: crocDraftKey(state.room), text: t.value };
       } else if (t && t.id === 'croc-guess-input' && state.room) {
         state.crocGuessDraft = { key: crocDraftKey(state.room), text: t.value };
+      } else if (t && (t.id === 'cn-clue-word' || t.id === 'cn-clue-number') && state.room) {
+        state.codenamesClueDraft = {
+          key: cnClueKey(state.room),
+          word: $('cn-clue-word') ? $('cn-clue-word').value : '',
+          number: $('cn-clue-number') ? $('cn-clue-number').value : ''
+        };
       }
     });
 
