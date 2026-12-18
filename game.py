@@ -24,6 +24,23 @@
 - после всех авторов — итоги игры: побеждает тот, кто набрал больше всех
   очков за игру; при равенстве — ничья.
 
+Игра «Кто я?» (режим mode="whoami"):
+- случайный игрок становится отгадывающим и не знает, кем является;
+- остальные присылают по варианту, кем он может быть, и голосуют, какой
+  вариант станет загаданным (отгадывающий не видит голосов и выбора);
+- отгадывающий спрашивает «да/нет» и в конце выбирает вариант из списка:
+  угадал — +3 ему, не угадал или не успел — по +1 остальным.
+
+Игра «Dota-крокодил» (режим mode="croc"):
+- в игре 5 слов из колоды «Крокодила» (90 слов: герои, предметы, способности,
+  крипы, объекты карты, руны, варды и механики, нейтральные артефакты и сценки);
+- ведущие сменяются по кругу: ведущий видит слово и пишет подсказки в общую
+  ленту (до 160 символов), остальные угадывают (до 60 символов); называть само
+  слово и однокоренные в подсказках запрещено;
+- первое верное совпадение (с учётом синонимов и вариантов написания) закрывает
+  ход: угадавший получает +2, ведущий +1; если время вышло или слово пропустили —
+  очков никому; после 5 слов побеждает тот, у кого больше очков за игру.
+
 Темы «Шпиона» расходуются навсегда: выпавшая тема помечается использованной в
 JSON-файле и больше не выпадает ни в этой комнате, ни в новых комнатах,
 ни после перезапуска сервера. Комнаты и очки хранятся в памяти.
@@ -44,10 +61,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from crocodile import (
+    CROCODILE_BY_ID,
+    CROCODILE_WORDS,
+    clue_violates,
+    is_correct_guess,
+    public_word,
+)
 from themes import THEMES
 
 APP_NAME = "Кто шпион? Dota 2 edition"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 12
@@ -59,9 +83,14 @@ JUDGE_SECONDS = 60
 GUESS_MAX_LEN = 60
 SPY_FIRST_SPEAKER_WEIGHT = 0.75  # шпион может говорить первым, но чуть реже мирного
 
-# Игры: «Кто шпион?», «Два факта и ложь», «Кто я?»
-MODES = ("spy", "facts", "whoami")
-MODE_LABELS = {"spy": "Кто шпион?", "facts": "Два факта и ложь", "whoami": "Кто я?"}
+# Игры: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил»
+MODES = ("spy", "facts", "whoami", "croc")
+MODE_LABELS = {
+    "spy": "Кто шпион?",
+    "facts": "Два факта и ложь",
+    "whoami": "Кто я?",
+    "croc": "Dota-крокодил",
+}
 FACT_WRITE_SECONDS = 180
 FACT_GUESS_SECONDS = 45
 FACT_REVEAL_SECONDS = 45
@@ -76,9 +105,22 @@ WHOAMI_MAX_LEN = 40
 WHOAMI_POINTS_GUESSER = 3
 WHOAMI_POINTS_OTHERS = 1
 
+# «Dota-крокодил»: ведущий объясняет слово подсказками, остальные угадывают
+CROC_WORDS_PER_GAME = 5
+CROC_CLUE_SECONDS = 90
+CROC_REVEAL_SECONDS = 20
+CROC_CLUE_MAX_LEN = 160
+CROC_GUESS_MAX_LEN = 60
+CROC_POINTS_GUESSER = 2
+CROC_POINTS_EXPLAINER = 1
+
 FACT_PHASES = ("facts_writing", "facts_guessing", "facts_reveal")
 WHOAMI_PHASES = ("whoami_submit", "whoami_vote", "whoami_guess")
-ACTIVE_PHASES = ("playing", "voting", "spy_guess", "judging") + FACT_PHASES + WHOAMI_PHASES
+CROC_PHASES = ("croc_clue", "croc_reveal")
+ACTIVE_PHASES = (
+    ("playing", "voting", "spy_guess", "judging")
+    + FACT_PHASES + WHOAMI_PHASES + CROC_PHASES
+)
 NAME_MAX = 18
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 CODE_LEN = 4
@@ -158,6 +200,20 @@ class Room:
     whoami_guessed: bool | None = None
     whoami_timed_out: bool = False
     whoami_winner_id: str | None = None
+    # «Dota-крокодил»: порядок ведущих, слова партии, текущее слово, лента и итоги
+    croc_order: list[str] = field(default_factory=list)
+    croc_word_ids: list[str] = field(default_factory=list)
+    croc_index: int = 0
+    croc_word: dict[str, Any] | None = None
+    croc_explainer_id: str | None = None
+    croc_explainer_name: str | None = None
+    croc_feed: list[dict[str, Any]] = field(default_factory=list)
+    croc_guessed_by_id: str | None = None
+    croc_guessed_by_name: str | None = None
+    croc_timed_out: bool = False
+    croc_skipped: bool = False
+    croc_winner_id: str | None = None
+    croc_turn_log: list[dict[str, Any]] = field(default_factory=list)
     notice: str = ""
     updated_at: float = 0.0
 
@@ -398,6 +454,9 @@ class GameStore:
                 return self._serialize_locked(room, player.id, now)
             if room.mode == "whoami":
                 self._start_whoami_locked(room, now)
+                return self._serialize_locked(room, player.id, now)
+            if room.mode == "croc":
+                self._start_croc_locked(room, now)
                 return self._serialize_locked(room, player.id, now)
             available = self._available_themes_locked()
             if not available:
@@ -670,6 +729,83 @@ class GameStore:
             )
             return self._serialize_locked(room, player.id, now)
 
+    # ------------------------------------------------------------------ #
+    #  «Dota-крокодил»                                                     #
+    # ------------------------------------------------------------------ #
+
+    def submit_croc_clue(self, code: Any, player_id: Any, token: Any, text: Any) -> dict[str, Any]:
+        """Ведущий пишет подсказку к загаданному слову в общую ленту."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "croc_clue":
+                raise GameError("Сейчас не время подсказывать слово.", 409, "conflict")
+            if player.id != room.croc_explainer_id:
+                raise GameError("Слово объясняет только ведущий.", 403, "forbidden")
+            clean = self._norm_croc_text(text, CROC_CLUE_MAX_LEN, "Напиши подсказку для слова.")
+            word = room.croc_word or {}
+            if clue_violates(word, clean):
+                raise GameError(
+                    "Нельзя называть загаданное слово или его однокоренные — объясни иначе.",
+                    400, "word_in_clue",
+                )
+            self._push_croc_feed_locked(room, "clue", player.id, player.name, clean)
+            room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
+    def guess_croc(self, code: Any, player_id: Any, token: Any, guess: Any) -> dict[str, Any]:
+        """Игрок (не ведущий) угадывает слово; первое верное совпадение закрывает ход."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "croc_clue":
+                raise GameError("Сейчас не время угадывать слово.", 409, "conflict")
+            if player.id == room.croc_explainer_id:
+                raise GameError("Ты объясняешь слово — угадывают остальные.", 403, "forbidden")
+            if player.id not in room.participants:
+                raise GameError("Ты не участвуешь в этой игре.", 403, "forbidden")
+            clean = self._norm_croc_text(guess, CROC_GUESS_MAX_LEN, "Введи вариант ответа.")
+            word = room.croc_word or {}
+            if is_correct_guess(word, clean):
+                self._push_croc_feed_locked(room, "correct", player.id, player.name, clean)
+                self._reveal_croc_turn_locked(room, now, guessed_by=player)
+            else:
+                self._push_croc_feed_locked(room, "guess", player.id, player.name, clean)
+                room.updated_at = now
+            return self._serialize_locked(room, player.id, now)
+
+    def skip_croc(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
+        """Ведущий или хост пропускает слово: ход закрывается без очков."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            if room.phase != "croc_clue":
+                raise GameError("Сейчас не время пропускать слово.", 409, "conflict")
+            if player.id != room.croc_explainer_id and player.id != room.host_id:
+                raise GameError("Пропустить слово может ведущий или хост.", 403, "forbidden")
+            self._reveal_croc_turn_locked(room, now, skipped=True)
+            return self._serialize_locked(room, player.id, now)
+
+    def next_croc(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
+        """Хост открывает следующее слово после разгадки (или завершает игру)."""
+        with self._lock:
+            now = self._now()
+            room = self._get_room_locked(code)
+            self._tick_locked(room, now)
+            player = self._auth_locked(room, player_id, token)
+            self._require_host(room, player)
+            if room.phase != "croc_reveal":
+                raise GameError("Сейчас не время переходить к следующему слову.", 409, "conflict")
+            room.croc_index += 1
+            self._begin_croc_turn_locked(room, now)
+            return self._serialize_locked(room, player.id, now)
+
     def to_lobby(self, code: Any, player_id: Any, token: Any) -> dict[str, Any]:
         with self._lock:
             now = self._now()
@@ -696,9 +832,15 @@ class GameStore:
             active = room.phase in ACTIVE_PHASES
             was_facts = room.phase in FACT_PHASES
             was_whoami = room.phase in WHOAMI_PHASES
-            was_spy = pid == room.spy_id if active and not was_facts and not was_whoami else False
+            was_croc = room.phase in CROC_PHASES
+            was_spy = (
+                pid == room.spy_id
+                if active and not was_facts and not was_whoami and not was_croc
+                else False
+            )
             was_participant = pid in room.participants
             was_current_fact_author = was_facts and self._fact_author_id_locked(room) == pid
+            was_croc_explainer = was_croc and room.croc_explainer_id == pid
 
             # Убираем игрока из списков и голосов
             room.players = [p for p in room.players if p.id != pid]
@@ -717,6 +859,8 @@ class GameStore:
                     room.turn_index %= len(room.order)
             if pid in room.participants:
                 room.participants.remove(pid)
+            if pid in room.croc_order:
+                room.croc_order.remove(pid)
             room.facts.pop(pid, None)
             room.fact_guesses.pop(pid, None)
             for author_guesses in room.fact_guesses.values():
@@ -732,7 +876,9 @@ class GameStore:
             if room.host_id == pid:
                 room.host_id = room.players[0].id
 
-            if active and was_whoami:
+            if active and was_croc:
+                self._croc_leave_locked(room, was_croc_explainer, now)
+            elif active and was_whoami:
                 self._whoami_leave_locked(room, pid, now)
             elif active and was_facts:
                 if len(room.players) < MIN_PLAYERS:
@@ -911,6 +1057,19 @@ class GameStore:
         room.whoami_guessed = None
         room.whoami_timed_out = False
         room.whoami_winner_id = None
+        room.croc_order = []
+        room.croc_word_ids = []
+        room.croc_index = 0
+        room.croc_word = None
+        room.croc_explainer_id = None
+        room.croc_explainer_name = None
+        room.croc_feed = []
+        room.croc_guessed_by_id = None
+        room.croc_guessed_by_name = None
+        room.croc_timed_out = False
+        room.croc_skipped = False
+        room.croc_winner_id = None
+        room.croc_turn_log = []
 
     # ------------------------------------------------------------------ #
     #  «Два факта и ложь»: внутренние помощники                           #
@@ -1290,6 +1449,169 @@ class GameStore:
         room.updated_at = now
 
     # ------------------------------------------------------------------ #
+    #  «Dota-крокодил»: внутренние помощники                              #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _norm_croc_text(raw: Any, max_len: int, empty_msg: str) -> str:
+        if not isinstance(raw, str):
+            raise GameError(empty_msg, 400, "bad_request")
+        spaced = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        clean = "".join(ch for ch in spaced if ch.isprintable())
+        text = " ".join(clean.split())
+        if not text:
+            raise GameError(empty_msg, 400, "bad_request")
+        if len(text) > max_len:
+            raise GameError(
+                f"Слишком длинный текст — максимум {max_len} символов.", 400, "bad_request",
+            )
+        return text
+
+    @staticmethod
+    def _push_croc_feed_locked(
+        room: Room, kind: str, author_id: str | None,
+        author_name: str | None, text: str,
+    ) -> None:
+        room.croc_feed.append({
+            "id": len(room.croc_feed) + 1,
+            "kind": kind,
+            "author_id": author_id,
+            "author_name": author_name or "—",
+            "text": text,
+        })
+
+    def _start_croc_locked(self, room: Room, now: float) -> None:
+        self._clear_round_locked(room)
+        room.round_number += 1
+        room.notice = ""
+        room.participants = [p.id for p in room.players]
+        pool = list(CROCODILE_WORDS)
+        picked: list[dict[str, Any]] = []
+        for _ in range(min(CROC_WORDS_PER_GAME, len(pool))):
+            word = self._rng.choice(pool)
+            picked.append(word)
+            pool = [w for w in pool if w["id"] != word["id"]]
+        room.croc_word_ids = [str(w["id"]) for w in picked]
+        order = [p.id for p in room.players]
+        self._rng.shuffle(order)
+        room.croc_order = order
+        room.croc_index = 0
+        room.started_at = now
+        room.updated_at = now
+        self._begin_croc_turn_locked(room, now)
+
+    def _begin_croc_turn_locked(self, room: Room, now: float) -> None:
+        if room.croc_index >= len(room.croc_word_ids):
+            self._finish_croc_game_locked(room, now)
+            return
+        order = [pid for pid in room.croc_order if room.player(pid) is not None]
+        if not order:
+            order = [p.id for p in room.players]
+            room.croc_order = order
+        explainer_id = order[room.croc_index % len(order)] if order else None
+        explainer = room.player(explainer_id)
+        word = CROCODILE_BY_ID.get(room.croc_word_ids[room.croc_index])
+        if explainer is None or word is None:
+            self._finish_croc_game_locked(room, now)
+            return
+        room.croc_word = word
+        room.croc_explainer_id = explainer_id
+        room.croc_explainer_name = explainer.name
+        room.croc_feed = []
+        room.croc_guessed_by_id = None
+        room.croc_guessed_by_name = None
+        room.croc_timed_out = False
+        room.croc_skipped = False
+        room.phase = "croc_clue"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _reveal_croc_turn_locked(
+        self, room: Room, now: float, *, guessed_by: Player | None = None,
+        timed_out: bool = False, skipped: bool = False,
+    ) -> None:
+        if room.phase != "croc_clue":
+            return
+        room.croc_timed_out = bool(timed_out)
+        room.croc_skipped = bool(skipped)
+        room.croc_guessed_by_id = guessed_by.id if guessed_by else None
+        room.croc_guessed_by_name = guessed_by.name if guessed_by else None
+        explainer_id = room.croc_explainer_id
+        explainer_name = room.croc_explainer_name or self._player_name(room, explainer_id)
+        points: dict[str, int] = {}
+        if guessed_by is not None:
+            guesser = room.player(guessed_by.id)
+            explainer = room.player(explainer_id)
+            if guesser is not None:
+                points[guesser.id] = CROC_POINTS_GUESSER
+            if explainer is not None and explainer.id != guessed_by.id:
+                points[explainer.id] = CROC_POINTS_EXPLAINER
+            for pid, pts in points.items():
+                p = room.player(pid)
+                if p is not None and pts:
+                    p.score += pts
+                    room.round_points[pid] = room.round_points.get(pid, 0) + pts
+        word = room.croc_word or {}
+        room.croc_turn_log.append({
+            "word_id": str(word.get("id", "")),
+            "word_name": str(word.get("name", "")),
+            "category_label": str(word.get("category_label", "")),
+            "difficulty_label": str(word.get("difficulty_label", "")),
+            "explainer_id": explainer_id,
+            "explainer_name": explainer_name,
+            "guessed_by_id": guessed_by.id if guessed_by else None,
+            "guessed_by_name": guessed_by.name if guessed_by else None,
+            "timed_out": bool(timed_out),
+            "skipped": bool(skipped),
+            "points": dict(points),
+        })
+        room.phase = "croc_reveal"
+        room.phase_started_at = now
+        room.updated_at = now
+
+    def _croc_leave_locked(self, room: Room, was_explainer: bool, now: float) -> None:
+        """Выход игрока во время «Dota-крокодила» (игрок уже удалён из комнаты)."""
+        if len(room.players) < MIN_PLAYERS:
+            self._clear_round_locked(room)
+            room.phase = "lobby"
+            room.notice = f"Игра отменена: игроков осталось меньше {MIN_PLAYERS}."
+            room.updated_at = now
+            return
+        if room.phase == "croc_clue" and was_explainer:
+            # ведущий вышел — слово раскрываем без очков, чтобы партия шла дальше
+            self._reveal_croc_turn_locked(room, now, skipped=True)
+        room.updated_at = now
+
+    def _finish_croc_game_locked(self, room: Room, now: float) -> None:
+        room.phase = "result"
+        room.phase_started_at = 0.0
+        parts = [pid for pid in room.participants if room.player(pid) is not None]
+        if not parts:
+            parts = [p.id for p in room.players]
+        game_points = {pid: room.round_points.get(pid, 0) for pid in parts}
+        best = max(game_points.values()) if game_points else 0
+        leaders = [pid for pid in parts if game_points.get(pid, 0) == best and best > 0]
+        if not leaders:
+            room.croc_winner_id = None
+            room.winner = "draw"
+            room.result_reason = "Никто не набрал очков — ничья!"
+        elif len(leaders) == 1:
+            room.croc_winner_id = leaders[0]
+            room.winner = leaders[0]
+            name = self._player_name(room, leaders[0])
+            room.result_reason = (
+                f"Победил {name}: {best} {self._plural_points(best)} за игру!"
+            )
+        else:
+            room.croc_winner_id = None
+            room.winner = "draw"
+            names = ", ".join(self._player_name(room, pid) for pid in leaders)
+            room.result_reason = (
+                f"Ничья: {names} — по {best} {self._plural_points_dative(best)} за игру!"
+            )
+        room.updated_at = now
+
+    # ------------------------------------------------------------------ #
     #  Таймеры и переходы фаз                                             #
     # ------------------------------------------------------------------ #
 
@@ -1324,6 +1646,13 @@ class GameStore:
         elif room.phase == "whoami_guess":
             if now - room.phase_started_at >= WHOAMI_GUESS_SECONDS:
                 self._finish_whoami_locked(room, now, guessed=False, timed_out=True)
+        elif room.phase == "croc_clue":
+            if now - room.phase_started_at >= CROC_CLUE_SECONDS:
+                self._reveal_croc_turn_locked(room, now, timed_out=True)
+        elif room.phase == "croc_reveal":
+            if now - room.phase_started_at >= CROC_REVEAL_SECONDS:
+                room.croc_index += 1
+                self._begin_croc_turn_locked(room, now)
 
     def _begin_voting_locked(self, room: Room, now: float) -> None:
         room.phase = "voting"
@@ -1468,6 +1797,10 @@ class GameStore:
             remaining_ms = int(max(0.0, WHOAMI_VOTE_SECONDS - (now - room.phase_started_at)) * 1000)
         elif phase == "whoami_guess":
             remaining_ms = int(max(0.0, WHOAMI_GUESS_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "croc_clue":
+            remaining_ms = int(max(0.0, CROC_CLUE_SECONDS - (now - room.phase_started_at)) * 1000)
+        elif phase == "croc_reveal":
+            remaining_ms = int(max(0.0, CROC_REVEAL_SECONDS - (now - room.phase_started_at)) * 1000)
 
         out: dict[str, Any] = {
             "code": room.code,
@@ -1542,6 +1875,24 @@ class GameStore:
                 "guess_seconds": WHOAMI_GUESS_SECONDS, "max_len": WHOAMI_MAX_LEN,
                 "points_guesser": WHOAMI_POINTS_GUESSER, "points_others": WHOAMI_POINTS_OTHERS,
             },
+            "croc_total": 0,
+            "croc_turn": 0,
+            "croc_explainer_id": None,
+            "croc_explainer_name": None,
+            "croc_word": None,
+            "croc_feed": [],
+            "croc_guessed_by_id": None,
+            "croc_guessed_by_name": None,
+            "croc_timed_out": False,
+            "croc_skipped": False,
+            "croc_winner_id": None,
+            "croc_summary": [],
+            "croc_constraints": {
+                "words_per_game": CROC_WORDS_PER_GAME, "clue_seconds": CROC_CLUE_SECONDS,
+                "reveal_seconds": CROC_REVEAL_SECONDS, "clue_max_len": CROC_CLUE_MAX_LEN,
+                "guess_max_len": CROC_GUESS_MAX_LEN, "points_guesser": CROC_POINTS_GUESSER,
+                "points_explainer": CROC_POINTS_EXPLAINER,
+            },
             "themes_left": len(self._available_themes_locked()),
             "themes_total": len(self._themes),
         }
@@ -1559,6 +1910,8 @@ class GameStore:
             "is_whoami_guesser": None,
             "whoami_candidate": None,
             "whoami_vote": None,
+            "is_croc_explainer": None,
+            "croc_word": None,
         }
 
         if phase == "playing":
@@ -1661,6 +2014,26 @@ class GameStore:
                 # Загаданный вариант видят только остальные — отгадывающий узнаёт его лишь в итогах.
                 if not is_guesser:
                     out["whoami_identity_text"] = room.whoami_identity_text
+        elif phase in ("croc_clue", "croc_reveal"):
+            names = {p.id: p.name for p in room.players}
+            explainer_id = room.croc_explainer_id
+            is_explainer = bool(viewer and viewer.id == explainer_id)
+            out["croc_total"] = len(room.croc_word_ids)
+            out["croc_turn"] = room.croc_index + 1
+            out["croc_explainer_id"] = explainer_id
+            out["croc_explainer_name"] = room.croc_explainer_name or names.get(explainer_id, "—")
+            out["croc_feed"] = [dict(item) for item in room.croc_feed]
+            you["is_croc_explainer"] = is_explainer
+            if phase == "croc_clue":
+                # Слово видит только ведущий; угадывающие не получают его даже в API.
+                if is_explainer and room.croc_word is not None:
+                    you["croc_word"] = public_word(room.croc_word)
+            else:
+                out["croc_word"] = public_word(room.croc_word) if room.croc_word else None
+                out["croc_guessed_by_id"] = room.croc_guessed_by_id
+                out["croc_guessed_by_name"] = room.croc_guessed_by_name
+                out["croc_timed_out"] = room.croc_timed_out
+                out["croc_skipped"] = room.croc_skipped
 
         # Роль и тема — только для себя и только пока раунд не раскрыт.
         if phase in ("playing", "voting", "spy_guess", "judging") and viewer:
@@ -1720,6 +2093,24 @@ class GameStore:
             ]
             if viewer:
                 you["is_whoami_guesser"] = viewer.id == guesser_id
+        elif phase == "result" and room.mode == "croc":
+            out["winner"] = room.winner
+            out["result_reason"] = room.result_reason
+            out["croc_winner_id"] = room.croc_winner_id
+            out["croc_total"] = len(room.croc_word_ids)
+            summary: list[dict[str, Any]] = []
+            for entry in room.croc_turn_log:
+                item = dict(entry)
+                item["points"] = [
+                    {"id": pid, "points": pts}
+                    for pid, pts in entry.get("points", {}).items() if pts
+                ]
+                summary.append(item)
+            out["croc_summary"] = summary
+            out["round_points"] = [
+                {"id": p.id, "points": room.round_points[p.id]}
+                for p in room.players if room.round_points.get(p.id)
+            ]
         elif phase == "result":
             out["accused_id"] = room.accused_id
             out["theme"] = dict(room.theme) if room.theme else None

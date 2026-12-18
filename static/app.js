@@ -28,7 +28,9 @@
     toastTimer: null,
     factsDraft: null,
     whoamiDraft: null,
-    whoamiPick: null
+    whoamiPick: null,
+    crocClueDraft: null,
+    crocGuessDraft: null
   };
 
   // ------------------------------------------------------------------ //
@@ -191,6 +193,14 @@
     state.deadline = st.phase_remaining_ms == null ? 0 : Date.now() + st.phase_remaining_ms;
     if (st.phase !== 'facts_writing') state.factsDraft = null;
     if (st.phase !== 'whoami_submit') state.whoamiDraft = null;
+    if (st.phase !== 'croc_clue') {
+      state.crocClueDraft = null;
+      state.crocGuessDraft = null;
+    } else {
+      var ck = crocDraftKey(st);
+      if (state.crocClueDraft && state.crocClueDraft.key !== ck) state.crocClueDraft = null;
+      if (state.crocGuessDraft && state.crocGuessDraft.key !== ck) state.crocGuessDraft = null;
+    }
     var phaseKey = st.code + ':' + st.phase + ':' + st.round_number;
     if (phaseKey !== state.phaseKey) {
       state.phaseKey = phaseKey;
@@ -268,7 +278,7 @@
     });
   }
 
-  function postAction(path, body, okMsg) {
+  function postAction(path, body, okMsg, onResult) {
     var s = state.session;
     if (!s || state.acting) return;
     state.acting = true;
@@ -284,6 +294,7 @@
       setOffline(false);
       if (res.state) applyState(res.state);
       if (okMsg) toast(okMsg, 'ok');
+      if (onResult) { try { onResult(true, res); } catch (e) { /* ignore */ } }
       schedulePoll(400);
     }, function (err) {
       state.acting = false;
@@ -294,6 +305,7 @@
       }
       if (err.network) setOffline(true);
       toast(err.message, 'err');
+      if (onResult) { try { onResult(false, err); } catch (e) { /* ignore */ } }
       schedulePoll(500);
     });
   }
@@ -373,7 +385,7 @@
   function rulesHtml() {
     var total = state.info && state.info.themes_total != null ? state.info.themes_total : 208;
     return '' +
-      '<p><b>В комнате три игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь. «Кто я?» — остальные придумывают и голосуют, кем является отгадывающий, а он угадывает это вопросами «да/нет».</p>' +
+      '<p><b>В комнате четыре игры — хост выбирает их в лобби.</b> «Кто шпион?» — один шпион против всех мирных с темой из Dota 2. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где ложь. «Кто я?» — остальные придумывают и голосуют, кем является отгадывающий, а он угадывает это вопросами «да/нет». «Dota-крокодил» — ведущий объясняет слово из Dota 2 подсказками, а остальные угадывают его в ленте.</p>' +
       '<p><b>Кто шпион?</b> Все мирные получают одну тему из колоды Dota 2 — название и описание. Шпион знает только, что он шпион, и должен вычислить тему по вашим ответам. Полного списка тем не видит никто: тема раскрывается только в конце раунда.</p>' +
       '<ol>' +
       '<li><b>Обсуждение.</b> Игроки по очереди задают вопросы любому участнику. Первый спрашивающий выбирается случайно — шпион тоже может им оказаться, но чуть реже мирных. Отвечать нужно коротко и так, чтобы свои поняли, а шпион — нет.</li>' +
@@ -383,7 +395,7 @@
       '<li><b>Шпион ушёл от ответа.</b> Если обвинили мирного, голоса разделились или никто не голосовал — побеждает шпион.</li>' +
       '</ol>' +
       '<p><b>Очки в «Кто шпион?».</b> Шпион получает <b>+2</b> за победу, каждый мирный — <b>+1</b> за победу мирных. Очки копятся в комнате от раунда к раунду.</p>' +
-      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2. В играх «Два факта и ложь» и «Кто я?» темы не расходуются.</p>' +
+      '<p><b>Темы не повторяются.</b> Выпавшая тема помечается использованной и больше не появляется — ни в этой комнате, ни в новой. В колоде тем: <b>' + esc(total) + '</b> — только герои и предметы Dota 2. В играх «Два факта и ложь», «Кто я?» и «Dota-крокодил» темы не расходуются.</p>' +
       '<p><b>Два факта и ложь.</b></p>' +
       '<ol>' +
       '<li><b>Пишем факты.</b> У каждого есть 3 минуты, чтобы написать о себе три утверждения про Dota 2: два правдивых и одно ложное. Ложное утверждение нужно отметить. Пока не пришлют факты все, свои можно менять.</li>' +
@@ -398,7 +410,15 @@
       '<li><b>Отгадывание.</b> Отгадывающий задаёт остальным вопросы, на которые можно ответить только «да» или «нет». Остальные видят загаданный вариант и честно отвечают. В конце у отгадывающего есть один финальный ответ — выбрать вариант из списка.</li>' +
       '</ol>' +
       '<p><b>Очки в «Кто я?».</b> Угадал — <b>+3</b> отгадывающему. Не угадал или не успел за 3 минуты — по <b>+1</b> каждому из остальных. Если никто не успел предложить варианты, игра заканчивается без очков. Если отгадывающий выходит из комнаты, игра отменяется.</p>' +
-      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать. В «Кто я?» задавай вопросы от общего к частному: сначала категория, потом сторона, роль и способности.</p>';
+      '<p><b>Dota-крокодил.</b></p>' +
+      '<ol>' +
+      '<li><b>Слова.</b> В игре 5 случайных слов из колоды «Крокодила»: герои, предметы, способности, крипы и боссы, объекты на карте, руны, варды и механики, нейтральные артефакты и сценки. Ведущие сменяются по кругу: каждый по очереди объясняет своё слово, остальные угадывают.</li>' +
+      '<li><b>Подсказки (90 секунд).</b> Ведущий видит слово, его категорию и сложность, а остальные — нет. Ведущий пишет подсказки в общую ленту (до 160 символов). Называть само слово и однокоренные слова нельзя — сервер отклонит такую подсказку.</li>' +
+      '<li><b>Догадки.</b> Остальные пишут варианты в ленту (до 60 символов) сколько угодно раз. Ответ засчитывается без учёта регистра, ё/е, апострофов и пунктуации; принимаются синонимы и частые варианты написания. Первое верное совпадение сразу закрывает ход.</li>' +
+      '<li><b>Разгадка (20 секунд).</b> Все видят слово, кто угадал, и ленту подсказок. Угадавший получает <b>+2</b>, ведущий — <b>+1</b>. Если время вышло или слово пропустили (ведущий или хост), очков никому. Хост открывает следующее слово сразу, либо через 20 секунд оно сменится само.</li>' +
+      '</ol>' +
+      '<p><b>Очки в «Dota-крокодиле».</b> Угадал слово — <b>+2</b> угадавшему и <b>+1</b> ведущему. После 5 слов побеждает тот, у кого больше всех очков за игру; при равенстве — ничья. Если игроков остаётся меньше 3, игра отменяется.</p>' +
+      '<p><b>Совет.</b> В «Кто шпион?» не называй тему прямо — иначе шпион сразу всё поймёт. В «Два фактах и лжи» делай ложь правдоподобной: чем ближе она к правде, тем сложнее угадать. В «Кто я?» задавай вопросы от общего к частному: сначала категория, потом сторона, роль и способности. В «Dota-крокодиле» начинай с категории и назначения, а потом переходи к деталям — и следи за догадками в ленте.</p>';
   }
 
   function handleAction(action, data, formEl) {
@@ -449,7 +469,7 @@
         postAction('/api/settings', { round_seconds: Number(data.seconds) });
         break;
       case 'mode':
-        if (data.mode === 'spy' || data.mode === 'facts' || data.mode === 'whoami') postAction('/api/mode', { mode: data.mode });
+        if (data.mode === 'spy' || data.mode === 'facts' || data.mode === 'whoami' || data.mode === 'croc') postAction('/api/mode', { mode: data.mode });
         break;
       case 'facts-submit': {
         var claims = [];
@@ -520,6 +540,54 @@
           postAction('/api/whoami-guess', { candidate_id: data.cid });
         }
         break;
+      case 'croc-clue': {
+        var clueInput = $('croc-clue-input');
+        var clueText = clueInput ? String(clueInput.value || '').trim() : '';
+        if (!clueText) {
+          setFormError('croc', 'Напиши подсказку для слова.');
+          if (clueInput) clueInput.focus();
+          return;
+        }
+        setFormError('croc', '');
+        postAction('/api/croc-clue', { text: clueText }, 'Подсказка отправлена', function (ok, res) {
+          if (ok) {
+            state.crocClueDraft = null;
+            setFormError('croc', '');
+            render();
+          } else if (res && res.message) {
+            setFormError('croc', res.message);
+          }
+        });
+        break;
+      }
+      case 'croc-guess': {
+        var crocGuessInput = $('croc-guess-input');
+        var crocGuessText = crocGuessInput ? String(crocGuessInput.value || '').trim() : '';
+        if (!crocGuessText) {
+          setFormError('croc-guess', 'Введи вариант ответа.');
+          if (crocGuessInput) crocGuessInput.focus();
+          return;
+        }
+        setFormError('croc-guess', '');
+        postAction('/api/croc-guess', { guess: crocGuessText }, '', function (ok, res) {
+          if (ok) {
+            state.crocGuessDraft = null;
+            setFormError('croc-guess', '');
+            if (res && res.state && res.state.phase === 'croc_clue') render();
+          } else if (res && res.message) {
+            setFormError('croc-guess', res.message);
+          }
+        });
+        break;
+      }
+      case 'croc-skip':
+        if (window.confirm('Пропустить это слово? Очков за него никто не получит.')) {
+          postAction('/api/croc-skip', null);
+        }
+        break;
+      case 'croc-next':
+        postAction('/api/croc-next', null);
+        break;
       case 'start':
         postAction('/api/start', null);
         break;
@@ -568,6 +636,7 @@
     var askerId = room.turn ? room.turn.asker_id : null;
     var factAuthorId = opts.highlightFactAuthor || null;
     var guesserId = opts.guesserId || null;
+    var explainerId = opts.explainerId || null;
     var votedMap = {};
     (opts.votedIds || room.voted_ids || []).forEach(function (id) { votedMap[id] = true; });
     var html = '<ul class="player-list">';
@@ -577,6 +646,7 @@
       if (opts.highlightAsker && p.id === askerId) cls += ' is-asker';
       if (factAuthorId && p.id === factAuthorId) cls += ' is-fact-author';
       if (guesserId && p.id === guesserId) cls += ' is-asker';
+      if (explainerId && p.id === explainerId) cls += ' is-asker';
       html += '<li class="' + cls + '">';
       html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
       html += '<div class="player-info"><div class="player-name">' + esc(p.name);
@@ -585,6 +655,7 @@
       if (opts.highlightAsker && p.id === askerId) html += '<span class="asker-mark">спрашивает</span>';
       if (factAuthorId && p.id === factAuthorId) html += '<span class="fact-mark">автор</span>';
       if (guesserId && p.id === guesserId) html += '<span class="asker-mark">отгадывает</span>';
+      if (explainerId && p.id === explainerId) html += '<span class="asker-mark">объясняет</span>';
       html += '</div>';
       if (opts.subHtml) html += '<div class="player-sub">' + opts.subHtml(p) + '</div>';
       html += '</div>';
@@ -626,9 +697,9 @@
     var themesLeft = info.themes_left != null ? info.themes_left : themeTotal;
     var html = '';
     html += '<section class="hero">';
-    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК · 3 игры</span>';
+    html += '<span class="hero-eyebrow eyebrow">Вечеринка для компании · телефон или ПК · 4 игры</span>';
     html += '<h1 class="hero-title">Кто шпион? <span class="text-radiant">Dota 2</span> <span class="text-dire">edition</span></h1>';
-    html += '<p class="hero-lead">Три игры для компании по Dota 2. «Кто шпион?» — все мирные знают тему, а шпион вычисляет её по вашим ответам. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где подвох. «Кто я?» — остальные придумывают и голосуют, кем ты являешься, а ты отгадываешь это вопросами «да/нет». Играйте с телефонов или ПК в одной комнате.</p>';
+    html += '<p class="hero-lead">Четыре игры для компании по Dota 2. «Кто шпион?» — все мирные знают тему, а шпион вычисляет её по вашим ответам. «Два факта и ложь» — каждый пишет о себе три утверждения про Dota 2, одно из них ложное, а остальные угадывают, где подвох. «Кто я?» — остальные придумывают и голосуют, кем ты являешься, а ты отгадываешь это вопросами «да/нет». «Dota-крокодил» — ведущий объясняет слово подсказками, а остальные угадывают его в ленте. Играйте с телефонов или ПК в одной комнате.</p>';
     html += '</section>';
 
     if (themesLeft <= 0) {
@@ -657,7 +728,7 @@
     html += '<div class="home-steps">';
     html += '<div class="step-card"><span class="step-num">1</span><div><b>Создай комнату</b><p>Хост открывает игру на компьютере и получает код из 4 букв.</p></div></div>';
     html += '<div class="step-card"><span class="step-num">2</span><div><b>Позови друзей</b><p>Друзья открывают ссылку или вводят код на телефонах — в той же Wi-Fi сети или по общей ссылке.</p></div></div>';
-    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?», «Два факта и ложь» или «Кто я?». Очки копятся в комнате.</p></div></div>';
+    html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?», «Два факта и ложь», «Кто я?» или «Dota-крокодил». Очки копятся в комнате.</p></div></div>';
     html += '</div>';
 
     appEl.innerHTML = html;
@@ -717,7 +788,7 @@
 
     html += '<section class="card lobby-card">';
     html += '<div><div class="field-label">Игра</div><div class="seg seg-mode">';
-    [['spy', 'Кто шпион?'], ['facts', 'Два факта и ложь'], ['whoami', 'Кто я?']].forEach(function (m) {
+    [['spy', 'Кто шпион?'], ['facts', 'Два факта и ложь'], ['whoami', 'Кто я?'], ['croc', 'Dota-крокодил']].forEach(function (m) {
       var active = room.mode === m[0] ? ' active' : '';
       html += '<button type="button" class="seg-btn' + active + '" data-action="mode" data-mode="' + m[0] + '"' + (isHost ? '' : ' disabled') + '>' + m[1] + '</button>';
     });
@@ -727,7 +798,9 @@
 
     var isFacts = room.mode === 'facts';
     var isWhoami = room.mode === 'whoami';
-    var isCustom = isFacts || isWhoami;
+    var isCroc = room.mode === 'croc';
+    var isCustom = isFacts || isWhoami || isCroc;
+    var isTeamGame = isCustom;
     if (!isCustom) {
       html += '<div><div class="field-label">Длительность обсуждения</div><div class="seg">';
       (room.settings.round_choices || []).forEach(function (sec) {
@@ -748,7 +821,7 @@
       if (!enoughPlayers) {
         html += '<p class="hint">Кнопка станет активной, когда наберётся ' + esc(room.min_players) + ' игрока.</p>';
       } else if (!isCustom && noThemes) {
-        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы. В «Два факта и ложь» и «Кто я?» темы не нужны.</p>';
+        html += '<p class="hint">Старт недоступен, пока в колоде не появятся новые темы. В «Два факта и ложь», «Кто я?» и «Dota-крокодиле» темы не нужны.</p>';
       }
     } else {
       var waitText = isCustom ? 'Ждём, пока хост начнёт игру. Пока можно повторить правила.' : 'Ждём, пока хост начнёт раунд. Пока можно повторить правила.';
@@ -768,6 +841,13 @@
       html += '<div><b>1.</b> Случайный игрок становится отгадывающим — он не знает, кем является. Остальные за 90 секунд присылают по одному варианту, кем он может быть: герой, предмет, кто угодно из Dota 2.</div>';
       html += '<div><b>2.</b> Все, кроме отгадывающего, за 45 секунд голосуют, какой вариант станет загаданным. Отгадывающий не видит голосов и выбранного варианта — только список.</div>';
       html += '<div><b>3.</b> Отгадывающий спрашивает «да/нет» и в конце выбирает вариант. Угадал — +3 очка ему. Не угадал или не успел — по +1 каждому из остальных.</div>';
+      html += '</div>';
+    } else if (isCroc) {
+      html += '<p class="hint">Игра «Dota-крокодил»: темы из колоды не расходуются. В колоде <b>' + esc(themesTotal) + '</b> тем, осталось <b>' + esc(themesLeft) + '</b> — они пригодятся в «Кто шпион?».</p>';
+      html += '<div class="mini-rules">';
+      html += '<div><b>1.</b> В игре 5 случайных слов из колоды «Крокодила»: герои, предметы, способности, крипы, объекты карты, руны, варды, нейтральные артефакты и сценки. Ведущие сменяются по кругу.</div>';
+      html += '<div><b>2.</b> Ведущий видит слово, а остальные — нет. Он пишет подсказки в общую ленту (90 секунд), не называя слово и однокоренные. Остальные пишут догадки в ленту.</div>';
+      html += '<div><b>3.</b> Первое верное совпадение закрывает ход: +2 угадавшему и +1 ведущему. Время вышло или слово пропустили — без очков. После 5 слов побеждает тот, у кого больше всех очков за игру.</div>';
       html += '</div>';
     } else {
       html += '<p class="hint">Тем в колоде: <b>' + esc(themesTotal) + '</b> · осталось: <b>' + esc(themesLeft) + '</b>. Использованные темы не возвращаются.</p>';
@@ -1721,6 +1801,248 @@
   }
 
   // ------------------------------------------------------------------ //
+  //  «Dota-крокодил»                                                     //
+  // ------------------------------------------------------------------ //
+
+  function crocDraftKey(room) {
+    return room.code + ':' + room.round_number + ':' + (room.croc_turn || 0) + ':' + room.phase;
+  }
+
+  function crocWordCardHtml(word, opts) {
+    opts = opts || {};
+    if (!word) return '';
+    var html = '<div class="croc-word-card' + (opts.clue ? ' is-clue' : '') + '">';
+    html += '<div class="eyebrow">' + (opts.clue ? 'Твоё слово · объясни его, не называя' : 'Загаданное слово') + '</div>';
+    html += '<div class="croc-word-name">' + esc(word.name) + '</div>';
+    html += '<div class="croc-word-tags">';
+    if (word.category_label) html += '<span class="tag neutral">' + esc(word.category_label) + '</span>';
+    if (word.difficulty_label) html += '<span class="tag neutral">' + esc(word.difficulty_label) + '</span>';
+    html += '</div>';
+    html += '</div>';
+    return html;
+  }
+
+  function crocFeedHtml(room, emptyText) {
+    var feed = room.croc_feed || [];
+    if (!feed.length) return '<p class="hint croc-feed-empty">' + esc(emptyText || 'Пока в ленте пусто.') + '</p>';
+    var html = '<ul class="croc-feed">';
+    feed.forEach(function (item) {
+      var kindLabel = item.kind === 'clue' ? 'подсказка' : (item.kind === 'correct' ? 'в точку!' : 'догадка');
+      var cls = 'croc-feed-item kind-' + esc(item.kind);
+      if (item.author_id === room.you.id) cls += ' is-mine';
+      html += '<li class="' + cls + '">';
+      html += '<div class="croc-feed-meta"><span class="croc-feed-kind">' + kindLabel + '</span><span class="croc-feed-author">' + esc(item.author_name) + '</span></div>';
+      html += '<div class="croc-feed-text">' + esc(item.text) + '</div>';
+      html += '</li>';
+    });
+    html += '</ul>';
+    return html;
+  }
+
+  function crocPlayersAside(room, legendHtml) {
+    return '<aside class="card game-players"><div class="card-head"><h2>Игроки <span class="count">' + esc(room.players.length) + '</span></h2></div>' +
+      playersListHtml(room, { explainerId: room.croc_explainer_id }) +
+      (legendHtml ? '<div class="legend">' + legendHtml + '</div>' : '') + '</aside>';
+  }
+
+  function renderCrocClue(room) {
+    var you = room.you;
+    var isExplainer = !!you.is_croc_explainer;
+    var isHost = you.is_host;
+    var explainerName = room.croc_explainer_name || playerName(room, room.croc_explainer_id);
+    var turn = room.croc_turn || 1;
+    var total = room.croc_total || 0;
+    var constraints = room.croc_constraints || {};
+    var clueMax = constraints.clue_max_len || 160;
+    var guessMax = constraints.guess_max_len || 60;
+    var dk = crocDraftKey(room);
+
+    var html = gameHead(room, 'Dota-крокодил · Слово ' + turn + ' из ' + total, '');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card croc-card">';
+    html += '<div class="vote-head"><div><div class="eyebrow">Dota-крокодил · Слово ' + esc(turn) + ' из ' + esc(total) + '</div>';
+    html += '<h2>' + (isExplainer ? 'Ты объясняешь слово' : esc(explainerName) + ' объясняет слово') + '</h2>';
+    html += '<p class="hint">' + (isExplainer
+      ? 'Пиши подсказки в ленту: начни с категории и назначения, потом переходи к деталям. Само слово и однокоренные называть нельзя — сервер отклонит такую подсказку.'
+      : 'Читай подсказки ведущего и пиши варианты в ленту. Ошибаться можно сколько угодно раз — первое верное совпадение сразу закроет ход.') + '</p></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">на подсказки и догадки</div></div></div>';
+
+    if (isExplainer) {
+      html += crocWordCardHtml(you.croc_word, { clue: true });
+    }
+
+    html += '<div class="croc-feed-wrap"><div class="field-label">Лента хода</div>';
+    html += crocFeedHtml(room, isExplainer ? 'Напиши первую подсказку — она появится здесь.' : 'Ждём первую подсказку ведущего.');
+    html += '</div>';
+
+    if (isExplainer) {
+      var clueDraft = state.crocClueDraft && state.crocClueDraft.key === dk ? state.crocClueDraft.text : '';
+      html += '<form class="croc-form" data-action="croc-clue" novalidate autocomplete="off">';
+      html += '<label class="field-label" for="croc-clue-input">Новая подсказка</label>';
+      html += '<div class="croc-form-row"><input class="input" id="croc-clue-input" maxlength="' + esc(clueMax) + '" placeholder="Например: предмет, который снимает дебаффы…" value="' + esc(clueDraft) + '" autocapitalize="sentences"><button type="submit" class="btn primary">Подсказать</button></div>';
+      html += '<p class="hint error" id="croc-err"></p>';
+      html += '<p class="hint">До ' + esc(clueMax) + ' символов. Подсказку и догадки видят все игроки комнаты.</p>';
+      html += '</form>';
+    } else {
+      var guessDraft = state.crocGuessDraft && state.crocGuessDraft.key === dk ? state.crocGuessDraft.text : '';
+      html += '<form class="croc-form" data-action="croc-guess" novalidate autocomplete="off">';
+      html += '<label class="field-label" for="croc-guess-input">Твоя догадка</label>';
+      html += '<div class="croc-form-row"><input class="input" id="croc-guess-input" maxlength="' + esc(guessMax) + '" placeholder="Например: Pudge, Aegis, Хук…" value="' + esc(guessDraft) + '" autocapitalize="sentences"><button type="submit" class="btn primary">Угадать</button></div>';
+      html += '<p class="hint error" id="croc-guess-err"></p>';
+      html += '<p class="hint">До ' + esc(guessMax) + ' символов. Регистр, ё/е, апострофы и пунктуация не важны; синонимы и частые варианты написания принимаются.</p>';
+      html += '</form>';
+    }
+
+    if (isExplainer || isHost) {
+      html += '<div class="croc-skip-row"><button type="button" class="btn ghost small danger-text" data-action="croc-skip">Пропустить слово</button><span class="hint">Слово раскроется без очков — пригодится, если объяснить не выходит.</span></div>';
+    }
+    html += '</section>';
+
+    if (isExplainer) {
+      html += '<section class="card tip-card"><b>Как объяснять</b><p>Описывай свойства и применение: для героя — роль и способности, для предмета — что даёт и кому нужен, для сценки — ситуацию на карте. Не называй слово целиком, его части и однокоренные.</p></section>';
+    } else {
+      html += '<section class="card tip-card"><b>Как угадывать</b><p>Пиши версии сразу, даже если не уверен: неверные догадки не штрафуются. Если подсказка указывает на конкретный предмет или героя — пробуй и сленговое название, и полное имя.</p></section>';
+    }
+
+    html += '</div>';
+    html += crocPlayersAside(room, '<span class="asker-mark">объясняет</span> ведущий этого слова');
+    html += '</div>';
+    return html;
+  }
+
+  function renderCrocReveal(room) {
+    var isHost = room.you.is_host;
+    var turn = room.croc_turn || 1;
+    var total = room.croc_total || 0;
+    var word = room.croc_word;
+    var guessedBy = room.croc_guessed_by_id;
+    var guessedName = room.croc_guessed_by_name || (guessedBy ? playerName(room, guessedBy) : '');
+    var explainerName = room.croc_explainer_name || playerName(room, room.croc_explainer_id);
+    var headline = guessedBy ? 'Слово разгадано!' : (room.croc_timed_out ? 'Время вышло' : 'Слово пропущено');
+    var note = guessedBy
+      ? '<b>' + esc(guessedName) + '</b> угадал(а) слово: +2 очка угадавшему и +1 ведущему.'
+      : 'В этом ходу никто не получил очков.';
+
+    var html = gameHead(room, 'Dota-крокодил · Разгадка', guessedBy ? 'radiant' : '');
+    html += '<div class="game-grid"><div class="game-main">';
+    html += '<section class="card croc-card croc-reveal">';
+    html += '<div class="vote-head"><div><div class="eyebrow">Слово ' + esc(turn) + ' из ' + esc(total) + ' · Разгадка</div>';
+    html += '<h2>' + headline + '</h2>';
+    html += '<p class="hint">' + note + '</p></div>';
+    html += '<div class="vote-time"><div class="timer small" data-timer>--:--</div><div class="timer-label">до следующего слова</div></div></div>';
+
+    html += '<div class="croc-reveal-grid">';
+    html += crocWordCardHtml(word, {});
+    html += '<div class="croc-reveal-info">';
+    html += '<div class="reveal-row"><div class="reveal-label">Ведущий</div><div class="reveal-value">' + esc(explainerName) + '</div></div>';
+    html += '<div class="reveal-row"><div class="reveal-label">Угадал(а)</div><div class="reveal-value">' + (guessedBy ? esc(guessedName) : '—') + '</div></div>';
+    html += '</div></div>';
+
+    html += '<div class="croc-feed-wrap"><div class="field-label">Лента хода</div>';
+    html += crocFeedHtml(room, 'В этом ходу не было ни подсказок, ни догадок.');
+    html += '</div>';
+    html += '</section>';
+
+    if (isHost) {
+      html += '<div class="croc-actions"><button type="button" class="btn primary big" data-action="croc-next">' + (turn >= total ? 'Показать итоги' : 'Следующее слово') + '</button><span class="hint">Или подожди — слово сменится само.</span></div>';
+    } else {
+      html += '<div class="waiting-box"><span class="pulse-dot"></span><span>Ждём, пока хост откроет следующее слово…</span></div>';
+      html += '<p class="hint">Если хост не нажмёт кнопку, следующее слово начнётся само, когда выйдет время.</p>';
+    }
+
+    html += '</div>';
+    html += crocPlayersAside(room, '<span class="asker-mark">объясняет</span> ведущий этого слова');
+    html += '</div>';
+    return html;
+  }
+
+  function renderCrocResult(room) {
+    var you = room.you;
+    var isHost = you.is_host;
+    var winner = null;
+    (room.players || []).forEach(function (p) { if (p.id === room.croc_winner_id) winner = p; });
+    var summary = room.croc_summary || [];
+
+    var html = gameHead(room, 'Dota-крокодил · Итоги', winner ? 'radiant' : '');
+    html += '<section class="result-hero ' + (winner ? 'facts' : 'neutral') + '">';
+    html += '<div class="result-kicker">Игра ' + esc(room.round_number) + ' · Dota-крокодил</div>';
+    html += '<h1>' + (winner ? 'Победил ' + esc(winner.name) + '!' : 'Ничья!') + '</h1>';
+    html += '<p>' + esc(room.result_reason) + '</p>';
+    html += '</section>';
+
+    html += '<div class="result-grid">';
+    var plus = {};
+    (room.round_points || []).forEach(function (r) { plus[r.id] = r.points; });
+    var sorted = room.players.slice().sort(function (a, b) { return b.score - a.score; });
+    html += '<section class="card score-card">';
+    html += '<div class="card-head"><h2>Счёт</h2><span class="count">за все игры</span></div>';
+    html += '<ul class="score-list">';
+    sorted.forEach(function (p) {
+      var won = p.id === room.croc_winner_id;
+      html += '<li class="score-item' + (won ? ' is-winner' : '') + '">';
+      html += '<span class="avatar ' + avatarClass(p.id) + '">' + esc(initial(p.name)) + '</span>';
+      html += '<span class="player-name">' + esc(p.name);
+      if (p.id === you.id) html += '<span class="you-tag">Ты</span>';
+      if (p.is_host) html += '<span class="host-tag">Хост</span>';
+      if (won) html += '<span class="winner-tag">победитель</span>';
+      html += '</span>';
+      if (plus[p.id]) html += '<span class="score-plus">+' + esc(plus[p.id]) + ' за игру</span>';
+      html += '<span class="score-total">' + esc(p.score) + ' ★</span>';
+      html += '</li>';
+    });
+    html += '</ul>';
+    var enoughPlayers = room.players.length >= room.min_players;
+    html += '<div class="result-actions">';
+    if (isHost) {
+      html += '<button type="button" class="btn primary big" data-action="start"' + (enoughPlayers ? '' : ' disabled') + '>Играть ещё</button>';
+      html += '<button type="button" class="btn secondary" data-action="to-lobby">В лобби</button>';
+    } else {
+      html += '<div class="waiting-box result-wait"><span class="pulse-dot"></span><span>Ждём, пока хост запустит новую игру.</span></div>';
+    }
+    html += '</div>';
+    if (!enoughPlayers) html += '<p class="hint game-note">Для новой игры нужно минимум ' + esc(room.min_players) + ' игрока.</p>';
+    html += '<p class="hint game-note">В лобби хост может сменить игру: «Кто шпион?», «Два факта и ложь», «Кто я?» или «Dota-крокодил».</p>';
+    html += '</section>';
+
+    html += '<section class="card croc-summary-card">';
+    html += '<div class="card-head"><h2>Как играли</h2><span class="count">' + summary.length + ' слов</span></div>';
+    if (!summary.length) {
+      html += '<p class="hint">' + esc(room.result_reason) + '</p>';
+    } else {
+      html += '<ul class="croc-summary">';
+      summary.forEach(function (t, i) {
+        var ptsHtml = '';
+        (t.points || []).forEach(function (x) {
+          ptsHtml += '<span class="croc-point">' + esc(playerName(room, x.id)) + ' +' + esc(x.points) + '</span>';
+        });
+        html += '<li class="croc-summary-item">';
+        html += '<span class="fact-num">' + (i + 1) + '</span>';
+        html += '<div class="croc-summary-body">';
+        html += '<div class="croc-summary-word">' + esc(t.word_name) + '</div>';
+        html += '<div class="croc-summary-meta">';
+        if (t.category_label) html += '<span class="tag neutral">' + esc(t.category_label) + '</span>';
+        if (t.difficulty_label) html += '<span class="tag neutral">' + esc(t.difficulty_label) + '</span>';
+        html += '<span class="croc-summary-person">ведущий: ' + esc(t.explainer_name) + '</span>';
+        if (t.guessed_by_id) {
+          html += '<span class="croc-summary-person is-guessed">угадал(а): ' + esc(t.guessed_by_name || playerName(room, t.guessed_by_id)) + '</span>';
+        } else if (t.skipped) {
+          html += '<span class="croc-summary-person">пропущено</span>';
+        } else {
+          html += '<span class="croc-summary-person">время вышло</span>';
+        }
+        html += '</div>';
+        if (ptsHtml) html += '<div class="croc-points">' + ptsHtml + '</div>';
+        html += '</div></li>';
+      });
+      html += '</ul>';
+    }
+    html += '</section>';
+
+    html += '</div>';
+    return html;
+  }
+
+  // ------------------------------------------------------------------ //
   //  Отрисовка и таймер                                                 //
   // ------------------------------------------------------------------ //
 
@@ -1740,9 +2062,12 @@
       case 'whoami_submit': html = renderWhoamiSubmit(room); break;
       case 'whoami_vote': html = renderWhoamiVote(room); break;
       case 'whoami_guess': html = renderWhoamiGuess(room); break;
+      case 'croc_clue': html = renderCrocClue(room); break;
+      case 'croc_reveal': html = renderCrocReveal(room); break;
       case 'result':
         html = room.mode === 'facts' ? renderFactsResult(room)
           : room.mode === 'whoami' ? renderWhoamiResult(room)
+          : room.mode === 'croc' ? renderCrocResult(room)
           : renderResult(room);
         break;
       default:
@@ -1830,6 +2155,10 @@
       } else if (t && t.id === 'whoami-input') {
         var whoDraft = ensureWhoamiDraft();
         if (whoDraft) whoDraft.text = t.value;
+      } else if (t && t.id === 'croc-clue-input' && state.room) {
+        state.crocClueDraft = { key: crocDraftKey(state.room), text: t.value };
+      } else if (t && t.id === 'croc-guess-input' && state.room) {
+        state.crocGuessDraft = { key: crocDraftKey(state.room), text: t.value };
       }
     });
 

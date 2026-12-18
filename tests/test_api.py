@@ -17,6 +17,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from game import APP_NAME, VERSION, GameStore  # noqa: E402
+from crocodile import CROCODILE_BY_ID  # noqa: E402
 from server import make_server  # noqa: E402
 from themes import THEMES  # noqa: E402
 
@@ -90,7 +91,7 @@ class StaticAndHeadersTests(ApiTestBase):
         status, headers, payload = self.call("GET", "/")
         self.assertEqual(status, 200)
         html = payload.decode("utf-8")
-        self.assertIn("Кто шпион? · Два факта и ложь · Кто я? — Dota 2 edition", html)
+        self.assertIn("Кто шпион? · Два факта и ложь · Кто я? · Dota-крокодил — Dota 2 edition", html)
         self.assertIn("/static/style.css", html)
         self.assertIn("/static/app.js", html)
         self.assertIn('id="modal"', html)
@@ -159,9 +160,10 @@ class StaticAndHeadersTests(ApiTestBase):
         self.assertEqual(data["version"], VERSION)
         self.assertEqual(data["port"], self.port)
         self.assertIsInstance(data["lan_urls"], list)
-        self.assertEqual([m["id"] for m in data["modes"]], ["spy", "facts", "whoami"])
+        self.assertEqual([m["id"] for m in data["modes"]], ["spy", "facts", "whoami", "croc"])
         self.assertEqual(
-            [m["label"] for m in data["modes"]], ["Кто шпион?", "Два факта и ложь", "Кто я?"],
+            [m["label"] for m in data["modes"]],
+            ["Кто шпион?", "Два факта и ложь", "Кто я?", "Dota-крокодил"],
         )
         self.assertNotIn("locations", data)
         # публичного списка тем нет: только счётчики
@@ -196,6 +198,11 @@ class StaticAndHeadersTests(ApiTestBase):
             'data-action="whoami-submit"', "renderWhoamiSubmit", "renderWhoamiVote",
             "renderWhoamiGuess", "renderWhoamiResult", "'whoami-vote'",
             'data-action="whoami-guess"', "whoami-confirm", "Кто я?",
+            "/api/croc-clue", "/api/croc-guess", "/api/croc-skip", "/api/croc-next",
+            'data-action="croc-clue"', 'data-action="croc-guess"',
+            'data-action="croc-skip"', 'data-action="croc-next"',
+            "renderCrocClue", "renderCrocReveal", "renderCrocResult",
+            "Dota-крокодил", "croc-feed", "croc-word-card",
         ):
             self.assertIn(marker, js, marker)
         self.assertIsNone(re.search(r"info\.themes(?!_)", js))
@@ -1207,6 +1214,412 @@ class WhoamiApiTests(ApiTestBase):
             {v["voter_id"]: v["candidate_id"] for v in st["whoami_votes"]},
             {others[0]["player_id"]: others[0]["player_id"], others[1]["player_id"]: others[0]["player_id"]},
         )
+
+
+class CrocApiTests(ApiTestBase):
+    def _room(self, count: int = 4):
+        host = self.create("CrocHost")
+        code = host["code"]
+        players = [host]
+        for i in range(1, count):
+            players.append(self.join(code, f"Croc{i}"))
+        return code, players
+
+    def test_mode_route_croc(self) -> None:
+        code, players = self._room(3)
+        host, guest = players[0], players[1]
+        status, data = self.post("/api/mode", guest, mode="croc")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        for bad in ("", "CROC", "crocodile", None, 5, ["croc"]):
+            status, data = self.post("/api/mode", host, mode=bad)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), repr(bad))
+        status, data = self.post("/api/mode", host, mode="croc")
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["mode"], st["mode_label"], st["phase"]), ("croc", "Dota-крокодил", "lobby"))
+        status, data = self.get_state(guest, code)
+        self.assertEqual(data["state"]["mode"], "croc")
+        self.assertEqual(data["state"]["mode_label"], "Dota-крокодил")
+        self.assertEqual(data["state"]["croc_total"], 0)
+        self.assertEqual(data["state"]["croc_feed"], [])
+        self.assertIsNone(data["state"]["croc_explainer_id"])
+        self.assertIsNone(data["state"]["you"]["is_croc_explainer"])
+        self.assertIsNone(data["state"]["you"]["croc_word"])
+        # обратно на шпиона — без проблем
+        status, data = self.post("/api/mode", host, mode="spy")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["mode_label"], "Кто шпион?")
+        # начать игру может только хост
+        status, data = self.post("/api/mode", host, mode="croc")
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/start", guest)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+
+    def test_croc_conflicts_in_other_modes(self) -> None:
+        checks = [
+            ("/api/croc-clue", {"text": "Подсказка"}),
+            ("/api/croc-guess", {"guess": "Пудж"}),
+            ("/api/croc-skip", {}),
+            ("/api/croc-next", {}),
+        ]
+        for mode in ("spy", "facts", "whoami"):
+            with self.subTest(mode=mode):
+                code, players = self._room(3)
+                host, guest = players[0], players[1]
+                if mode != "spy":
+                    status, _ = self.post("/api/mode", host, mode=mode)
+                    self.assertEqual(status, 200)
+                status, _ = self.post("/api/start", host)
+                for path, extra in checks:
+                    status, data = self.post(path, guest, **extra)
+                    expected = (403, "forbidden") if path == "/api/croc-next" else (409, "conflict")
+                    self.assertEqual((status, data.get("code")), expected, path)
+                    status, data = self.post(path, host, **extra)
+                    self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+                status, data = self.post("/api/mode", host, mode="croc")
+                self.assertEqual((status, data.get("code")), (409, "conflict"))
+                # новый игрок в разгар крокодила не войдёт
+        code, players = self._room(3)
+        self.post("/api/mode", players[0], mode="croc")
+        self.post("/api/start", players[0])
+        status, data = self.json_call("POST", "/api/join", {"room": code, "name": "Late"})
+        self.assertEqual((status, data.get("code")), (409, "conflict"))
+
+    def test_croc_flow_over_http(self) -> None:
+        code, players = self._room(5)
+        host, guest = players[0], players[1]
+        by_id = {p["player_id"]: p for p in players}
+        zero_scores = [0] * len(players)
+        # до старта крокодильи маршруты недоступны
+        for path, extra in (
+            ("/api/croc-clue", {"text": "Подсказка"}),
+            ("/api/croc-guess", {"guess": "Пудж"}),
+            ("/api/croc-skip", {}),
+            ("/api/croc-next", {}),
+        ):
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+
+        status, data = self.post("/api/mode", host, mode="croc")
+        self.assertEqual(status, 200, data)
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual((st["croc_total"], st["croc_turn"]), (5, 1))
+        self.assertEqual(st["croc_feed"], [])
+        self.assertIsNone(st["croc_word"])
+        self.assertEqual(st["round_number"], 1)
+        self.assertEqual(st["croc_constraints"], {
+            "words_per_game": 5, "clue_seconds": 90, "reveal_seconds": 20,
+            "clue_max_len": 160, "guess_max_len": 60, "points_guesser": 2,
+            "points_explainer": 1,
+        })
+        explainer_id = st["croc_explainer_id"]
+        self.assertIn(explainer_id, by_id)
+        explainer = by_id[explainer_id]
+        guessers = [p for p in players if p["player_id"] != explainer_id]
+        # обычные угадывающие (не хост) — чтобы проверять запреты для них
+        plain_guessers = [p for p in guessers if p["player_id"] != host["player_id"]]
+        self.assertGreaterEqual(len(plain_guessers), 3)
+        wrong_guesser, second_wrong, guesser2 = plain_guessers[:3]
+
+        # слово видит только ведущий; чужие ответы и списки не утекают
+        status, edata = self.get_state(explainer, code)
+        self.assertEqual(status, 200)
+        est = edata["state"]
+        self.assertTrue(est["you"]["is_croc_explainer"])
+        word = est["you"]["croc_word"]
+        self.assertIsNotNone(word)
+        self.assertEqual(set(word), {"id", "name", "category", "category_label", "difficulty", "difficulty_label"})
+        self.assertIsNone(est["croc_word"])  # топ-левел слово скрыто и от ведущего
+        self.assertEqual(est["croc_explainer_name"], explainer["name"])
+        self.assertEqual(est["croc_explainer_id"], explainer_id)
+        self.assertNotIn("accepted", json.dumps(edata, ensure_ascii=False))
+        self.assertNotIn("aliases", json.dumps(edata, ensure_ascii=False))
+        ru, en = word["name"].rsplit(" (", 1)
+        en = en[:-1]
+        for p in guessers:
+            status, gdata = self.get_state(p, code)
+            self.assertEqual(status, 200)
+            gst = gdata["state"]
+            self.assertEqual(gst["phase"], "croc_clue")
+            self.assertIs(gst["you"]["is_croc_explainer"], False)
+            self.assertIsNone(gst["you"]["croc_word"])
+            self.assertIsNone(gst["croc_word"])
+            self.assertEqual(gst["croc_explainer_id"], explainer_id)
+            self.assertEqual(gst["croc_explainer_name"], explainer["name"])
+            blob = json.dumps(gdata, ensure_ascii=False)
+            for needle in (word["id"], ru, en, "accepted", "aliases"):
+                self.assertNotIn(needle, blob, needle)
+
+        # права: подсказка — только ведущему, догадка — только не ведущему
+        status, data = self.post("/api/croc-clue", wrong_guesser, text="Толстый герой с крюком")
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/croc-guess", explainer, guess=ru)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/croc-skip", wrong_guesser)
+        self.assertEqual((status, data.get("code")), (403, "forbidden"))
+
+        # валидация подсказки
+        for body in (
+            {}, {"text": ""}, {"text": "   "}, {"text": "\n\t"}, {"text": 5},
+            {"text": ["x"]}, {"text": None}, {"text": "x" * 161},
+        ):
+            status, data = self.post("/api/croc-clue", explainer, **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), repr(body))
+        for text in (word["name"], ru, ru.upper(), en, en.upper(), "ну " + ru + "!",
+                     str(CROCODILE_BY_ID[word["id"]]["accepted"][0]).upper()):
+            status, data = self.post("/api/croc-clue", explainer, text=text)
+            self.assertEqual((status, data.get("code")), (400, "word_in_clue"), text)
+        status, data = self.get_state(host, code)
+        self.assertEqual(data["state"]["croc_feed"], [])
+
+        # корректная подсказка (160 символов — максимум)
+        status, data = self.post("/api/croc-clue", explainer, text="  Толстый\n герой\tс крюком — ищи   его!  ")
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_feed"], [{
+            "id": 1, "kind": "clue", "author_id": explainer_id,
+            "author_name": explainer["name"], "text": "Толстый герой с крюком — ищи его!",
+        }])
+        exact = "а" * 160
+        status, data = self.post("/api/croc-clue", explainer, text=exact)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["croc_feed"][-1]["text"], exact)
+        self.assertEqual(data["state"]["croc_feed"][-1]["kind"], "clue")
+        # лента и счётчики одинаковы у всех, слово всё ещё скрыто
+        status, gdata = self.get_state(guesser2, code)
+        gst = gdata["state"]
+        self.assertEqual(gst["croc_feed"], data["state"]["croc_feed"])
+        self.assertIsNone(gst["you"]["croc_word"])
+        self.assertEqual([p["score"] for p in gst["players"]], zero_scores)
+        self.assertEqual(gst["round_points"], [])
+
+        # валидация догадки
+        for body in (
+            {}, {"guess": ""}, {"guess": "   "}, {"guess": 5}, {"guess": ["x"]},
+            {"guess": None}, {"guess": "x" * 61}, {"text": "Пудж"},
+        ):
+            status, data = self.post("/api/croc-guess", wrong_guesser, **body)
+            self.assertEqual((status, data.get("code")), (400, "bad_request"), repr(body))
+
+        # неверная догадка остаётся в ленте, ход продолжается
+        status, data = self.post("/api/croc-guess", wrong_guesser, guess="  Кристалка!  ")
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_feed"][-1], {
+            "id": 3, "kind": "guess", "author_id": wrong_guesser["player_id"],
+            "author_name": wrong_guesser["name"], "text": "Кристалка!",
+        })
+        self.assertIsNone(st["you"]["croc_word"])
+        self.assertEqual([p["score"] for p in st["players"]], zero_scores)
+        # 60 символов — максимум для догадки
+        status, data = self.post("/api/croc-guess", second_wrong, guess="ы" * 60)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["state"]["croc_feed"][-1]["text"], "ы" * 60)
+        self.assertEqual(data["state"]["croc_feed"][-1]["kind"], "guess")
+
+        # верный ответ в другом регистре/с пунктуацией/пробелами
+        alias = str(CROCODILE_BY_ID[word["id"]]["accepted"][0])
+        variant = "  " + alias.upper() + "! "
+        status, data = self.post("/api/croc-guess", guesser2, guess=variant)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertEqual(st["croc_explainer_id"], explainer_id)
+        self.assertEqual(st["croc_explainer_name"], explainer["name"])
+        self.assertEqual(st["croc_guessed_by_id"], guesser2["player_id"])
+        self.assertEqual(st["croc_guessed_by_name"], guesser2["name"])
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertEqual(st["croc_word"], word)
+        self.assertEqual(st["croc_feed"][-1], {
+            "id": 5, "kind": "correct", "author_id": guesser2["player_id"],
+            "author_name": guesser2["name"], "text": variant.strip(),
+        })
+        expected_scores = {p["player_id"]: 0 for p in players}
+        expected_scores[guesser2["player_id"]] = 2
+        expected_scores[explainer_id] = 1
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, expected_scores)
+        self.assertEqual(st["round_points"], [])
+        self.assertIsNone(st["winner"])
+
+        # разгадку и ленту видят все
+        for p in players:
+            status, rdata = self.get_state(p, code)
+            rst = rdata["state"]
+            self.assertEqual(rst["phase"], "croc_reveal")
+            self.assertEqual(rst["croc_word"], word)
+            self.assertEqual(rst["croc_feed"], st["croc_feed"])
+            self.assertEqual(rst["croc_guessed_by_id"], guesser2["player_id"])
+            self.assertIs(rst["you"]["is_croc_explainer"], p["player_id"] == explainer_id)
+            self.assertIsNone(rst["you"]["croc_word"])
+
+        # в разгадке подсказки/догадки/пропуск закрыты, «дальше» — только хосту
+        for path, extra in (
+            ("/api/croc-clue", {"text": "ещё"}),
+            ("/api/croc-guess", {"guess": "неверно"}),
+            ("/api/croc-skip", {}),
+        ):
+            status, data = self.post(path, explainer, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+        for p in players[1:]:
+            status, data = self.post("/api/croc-next", p)
+            self.assertEqual((status, data.get("code")), (403, "forbidden"))
+        status, data = self.post("/api/croc-next", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_turn"], 2)
+        self.assertEqual(st["croc_total"], 5)
+        self.assertEqual(st["croc_feed"], [])
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertIsNone(st["croc_guessed_by_name"])
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertIsNone(st["croc_word"])
+        explainer2_id = st["croc_explainer_id"]
+        self.assertNotEqual(explainer2_id, explainer_id)
+        explainer2 = by_id[explainer2_id]
+        status, e2data = self.get_state(explainer2, code)
+        e2st = e2data["state"]
+        self.assertTrue(e2st["you"]["is_croc_explainer"])
+        self.assertNotEqual(e2st["you"]["croc_word"]["id"], word["id"])  # слова не повторяются
+        self.assertIsNone(e2st["croc_word"])
+        # счёт за первое слово сохранился
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, expected_scores)
+
+        # хост (или ведущий) пропускает оставшиеся слова; хост открывает следующие
+        turn = 2
+        while True:
+            status, data = self.post("/api/croc-skip", host)
+            self.assertEqual(status, 200, data)
+            st = data["state"]
+            self.assertEqual(st["phase"], "croc_reveal")
+            self.assertEqual(st["croc_turn"], turn)
+            self.assertIs(st["croc_skipped"], True)
+            self.assertIs(st["croc_timed_out"], False)
+            self.assertIsNone(st["croc_guessed_by_id"])
+            self.assertIsNone(st["croc_guessed_by_name"])
+            self.assertEqual(st["croc_feed"], [])
+            status, data = self.post("/api/croc-next", host)
+            self.assertEqual(status, 200, data)
+            st = data["state"]
+            turn += 1
+            if st["phase"] == "result":
+                break
+            self.assertEqual(st["phase"], "croc_clue")
+            self.assertEqual(st["croc_turn"], turn)
+        self.assertEqual(turn, 6)
+        self.assertEqual(st["round_number"], 1)
+        self.assertEqual(st["winner"], guesser2["player_id"])
+        self.assertEqual(st["croc_winner_id"], guesser2["player_id"])
+        self.assertEqual(st["result_reason"], f"Победил {guesser2['name']}: 2 очка за игру!")
+        self.assertEqual(st["croc_total"], 5)
+        self.assertEqual(st["croc_turn"], 0)
+        self.assertIsNone(st["croc_word"])
+        self.assertEqual(len(st["croc_summary"]), 5)
+        self.assertEqual(st["croc_summary"][0]["word_id"], word["id"])
+        self.assertEqual(st["croc_summary"][0]["guessed_by_id"], guesser2["player_id"])
+        self.assertEqual(st["croc_summary"][0]["points"], [
+            {"id": guesser2["player_id"], "points": 2},
+            {"id": explainer_id, "points": 1},
+        ])
+        for item in st["croc_summary"][1:]:
+            self.assertIsNone(item["guessed_by_id"])
+            self.assertIs(item["skipped"], True)
+            self.assertEqual(item["points"], [])
+        self.assertEqual(len({item["word_id"] for item in st["croc_summary"]}), 5)
+        self.assertEqual(
+            {x["id"]: x["points"] for x in st["round_points"]},
+            {guesser2["player_id"]: 2, explainer_id: 1},
+        )
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, expected_scores)
+        # итоги одинаковы для всех
+        for p in players:
+            status, rdata = self.get_state(p, code)
+            self.assertEqual(status, 200)
+            self.assertEqual(rdata["state"]["croc_summary"], st["croc_summary"])
+            self.assertEqual(rdata["state"]["winner"], guesser2["player_id"])
+            self.assertEqual(rdata["state"]["croc_winner_id"], guesser2["player_id"])
+        # после итогов маршруты недоступны
+        for path, extra in (
+            ("/api/croc-clue", {"text": "ещё"}),
+            ("/api/croc-guess", {"guess": "Пудж"}),
+            ("/api/croc-skip", {}),
+            ("/api/croc-next", {}),
+        ):
+            status, data = self.post(path, host, **extra)
+            self.assertEqual((status, data.get("code")), (409, "conflict"), path)
+
+        # в лобби очки сохраняются, поля раунда очищены, вторая игра стартует заново
+        status, data = self.post("/api/to-lobby", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["mode"], "croc")
+        self.assertEqual(st["croc_summary"], [])
+        self.assertEqual(st["croc_feed"], [])
+        self.assertEqual(st["croc_total"], 0)
+        self.assertIsNone(st["croc_explainer_id"])
+        self.assertIsNone(st["croc_winner_id"])
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, expected_scores)
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["round_number"], st["croc_turn"]), ("croc_clue", 2, 1))
+        self.assertEqual(st["croc_summary"], [])
+        self.assertIsNone(st["croc_winner_id"])
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]}, expected_scores)
+
+    def test_croc_leave_explainer_over_http(self) -> None:
+        code, players = self._room(4)
+        host = players[0]
+        by_id = {p["player_id"]: p for p in players}
+        status, _ = self.post("/api/mode", host, mode="croc")
+        self.assertEqual(status, 200)
+        status, data = self.post("/api/start", host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        explainer = by_id[st["croc_explainer_id"]]
+        status, ldata = self.post("/api/leave", explainer)
+        self.assertEqual(status, 200, ldata)
+        self.assertEqual(ldata, {"ok": True, "left": True, "closed": False})
+        # слово раскрывается без очков, игра идёт дальше; хост мог смениться
+        new_host = None
+        rst: dict = {}
+        for p in players:
+            if p["player_id"] == explainer["player_id"]:
+                continue
+            status, sdata = self.get_state(p, code)
+            self.assertEqual(status, 200)
+            if sdata["state"]["you"]["is_host"]:
+                new_host, rst = p, sdata["state"]
+        self.assertIsNotNone(new_host)
+        self.assertEqual(rst["phase"], "croc_reveal")
+        self.assertIs(rst["croc_skipped"], True)
+        self.assertIs(rst["croc_timed_out"], False)
+        self.assertIsNone(rst["croc_guessed_by_id"])
+        self.assertIsNone(rst["croc_guessed_by_name"])
+        self.assertIsNotNone(rst["croc_word"])
+        self.assertEqual(rst["croc_explainer_id"], explainer["player_id"])
+        self.assertEqual([p["score"] for p in rst["players"]], [0, 0, 0])
+        self.assertNotIn(explainer["player_id"], [p["id"] for p in rst["players"]])
+        # новый хост открывает следующее слово
+        status, data = self.post("/api/croc-next", new_host)
+        self.assertEqual(status, 200, data)
+        st = data["state"]
+        self.assertEqual((st["phase"], st["croc_turn"]), ("croc_clue", 2))
+        self.assertNotEqual(st["croc_explainer_id"], explainer["player_id"])
+        self.assertEqual(st["croc_feed"], [])
+        # выбывший ведущий потерял сессию
+        status, data = self.post("/api/croc-clue", explainer, text="ещё подсказка")
+        self.assertEqual((status, data.get("code")), (403, "session_lost"))
 
 
 class PortEnvTests(unittest.TestCase):

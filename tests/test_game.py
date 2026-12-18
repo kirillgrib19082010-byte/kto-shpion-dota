@@ -15,7 +15,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from collections import Counter  # noqa: E402
+
 from game import (  # noqa: E402
+    CROC_CLUE_MAX_LEN,
+    CROC_CLUE_SECONDS,
+    CROC_GUESS_MAX_LEN,
+    CROC_PHASES,
+    CROC_POINTS_EXPLAINER,
+    CROC_POINTS_GUESSER,
+    CROC_REVEAL_SECONDS,
+    CROC_WORDS_PER_GAME,
     FACT_GUESS_SECONDS,
     FACT_MAX_LEN,
     FACT_REVEAL_SECONDS,
@@ -42,6 +52,18 @@ from game import (  # noqa: E402
     default_used_file,
 )
 from themes import CATEGORIES, THEMES  # noqa: E402
+
+from crocodile import (  # noqa: E402
+    CROCODILE_BY_ID,
+    CROCODILE_CATEGORIES,
+    CROCODILE_DIFFICULTIES,
+    CROCODILE_WORDS,
+    clue_violates,
+    is_correct_guess,
+    normalize_answer,
+    public_word,
+)
+
 
 WRONG_GUESS = "Заведомо неверная догадка"
 
@@ -1368,7 +1390,7 @@ class FactsModeTests(unittest.TestCase):
     # ------------------------------------------------------------------ #
 
     def test_modes_constant_and_default(self) -> None:
-        self.assertEqual(MODES, ("spy", "facts", "whoami"))
+        self.assertEqual(MODES, ("spy", "facts", "whoami", "croc"))
         store, _ = make_store()
         code, players = make_room(store, 3)
         st = store.get_state(code, players[0]["id"], players[0]["token"])
@@ -1387,6 +1409,21 @@ class FactsModeTests(unittest.TestCase):
         self.assertIsNone(st["you"]["whoami_candidate"])
         self.assertIsNone(st["you"]["whoami_vote"])
         self.assertEqual(st["whoami_votes"], [])
+        # поля «Dota-крокодила» тоже пустые
+        self.assertIsNone(st["croc_explainer_id"])
+        self.assertIsNone(st["croc_explainer_name"])
+        self.assertIsNone(st["croc_word"])
+        self.assertEqual(st["croc_feed"], [])
+        self.assertEqual(st["croc_total"], 0)
+        self.assertEqual(st["croc_turn"], 0)
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertIsNone(st["croc_guessed_by_name"])
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertIsNone(st["croc_winner_id"])
+        self.assertEqual(st["croc_summary"], [])
+        self.assertIsNone(st["you"]["is_croc_explainer"])
+        self.assertIsNone(st["you"]["croc_word"])
 
     def test_set_mode_only_host_and_only_lobby(self) -> None:
         store, _ = make_store()
@@ -2771,6 +2808,1039 @@ class WhoamiModeTests(unittest.TestCase):
                 if stage == "whoami_guess":
                     store.vote_whoami(code, s1["id"], s1["token"], s1["id"])
                     store.vote_whoami(code, s2["id"], s2["token"], s1["id"])
+                self.assertEqual(store._rooms[code].phase, stage)
+                with self.assertRaises(GameError) as ctx:
+                    store.join_room(code, "Late")
+                self.assertEqual(ctx.exception.code, "conflict")
+                self.assertEqual(len(store._rooms[code].players), 3)
+
+
+# ====================================================================== #
+#  Колода «Dota-крокодил»                                                #
+# ====================================================================== #
+
+class CrocodileBankTests(unittest.TestCase):
+    def test_bank_structure_categories_and_names(self) -> None:
+        self.assertEqual(len(CROCODILE_WORDS), 90)
+        self.assertEqual(len(CROCODILE_BY_ID), 90)
+        ids = [w["id"] for w in CROCODILE_WORDS]
+        self.assertEqual(len(set(ids)), 90)
+        self.assertEqual(list(CROCODILE_BY_ID), ids)
+        self.assertEqual(
+            Counter(w["difficulty"] for w in CROCODILE_WORDS),
+            {"easy": 30, "medium": 30, "hard": 30},
+        )
+        self.assertEqual(CROCODILE_DIFFICULTIES, {"easy": "Лёгкий", "medium": "Средний", "hard": "Сложный"})
+        self.assertEqual(CROCODILE_CATEGORIES, {
+            "heroes": "Герои",
+            "items": "Предметы",
+            "abilities": "Способности",
+            "creeps": "Крипы и боссы",
+            "map": "Объекты на карте",
+            "runes": "Руны",
+            "mechanics": "Варды и механики",
+            "neutrals": "Нейтральные артефакты",
+            "scenes": "Сценки",
+        })
+        self.assertEqual(Counter(w["category"] for w in CROCODILE_WORDS), {
+            "items": 26, "heroes": 20, "abilities": 12, "scenes": 8, "neutrals": 6,
+            "creeps": 5, "map": 5, "runes": 4, "mechanics": 4,
+        })
+        # удалённые категории не вернулись
+        self.assertNotIn("memes", CROCODILE_CATEGORIES)
+        self.assertNotIn("Мемы и сленг", CROCODILE_CATEGORIES.values())
+        self.assertNotIn("Сценки и мемы", CROCODILE_CATEGORIES.values())
+        for w in CROCODILE_WORDS:
+            self.assertEqual(w["category_label"], CROCODILE_CATEGORIES[w["category"]], w["id"])
+            self.assertEqual(w["difficulty_label"], CROCODILE_DIFFICULTIES[w["difficulty"]], w["id"])
+            # формат названия: по-русски, затем английское в скобках
+            self.assertRegex(w["name"], r"^[^(]+ \([^()]+\)$", w["id"])
+            self.assertIsInstance(w["aliases"], list)
+            self.assertTrue(w["aliases"], w["id"])
+            self.assertTrue(w["accepted"], w["id"])
+            self.assertEqual(len(w["accepted"]), len(set(w["accepted"])), w["id"])
+            for alias in w["accepted"]:
+                self.assertTrue(alias, w["id"])
+                self.assertEqual(alias, normalize_answer(alias), w["id"])
+            ru, en = str(w["name"]).rsplit(" (", 1)
+            self.assertIn(normalize_answer(ru), w["accepted"], w["id"])
+            self.assertIn(normalize_answer(en[:-1]), w["accepted"], w["id"])
+
+    def test_scenes_only_hard_and_exact_list(self) -> None:
+        scenes = [w for w in CROCODILE_WORDS if w["category"] == "scenes"]
+        self.assertEqual(len(scenes), 8)
+        self.assertTrue(all(w["difficulty"] == "hard" for w in scenes))
+        self.assertEqual([w["name"] for w in scenes], [
+            "Оффлейнер в лесу (Offlaner in the jungle)",
+            "Течис заминировал фонтан (Techies mined the fountain)",
+            "Ганк с смоком (Smoke gank)",
+            "Купи БКБ (Buy BKB)",
+            "Умер без байбека (Died without buyback)",
+            "Нафидил (Fed)",
+            "Украл аегис (Stole Aegis)",
+            "Миссклик (Misclick)",
+        ])
+        self.assertEqual([w["id"] for w in scenes], [
+            "offlaner_in_jungle", "techies_mined_fountain", "smoke_gank", "buy_bkb",
+            "died_without_buyback", "fed", "stole_aegis", "misclick",
+        ])
+
+    def test_patch_742_neutrals_and_no_cycled_out_items(self) -> None:
+        neutrals = [w for w in CROCODILE_WORDS if w["category"] == "neutrals"]
+        self.assertEqual(
+            {w["id"] for w in neutrals},
+            {"red_ledger", "brick", "balmhook", "vile_phial", "helm_of_the_hivemind", "chipped_vest"},
+        )
+        self.assertTrue(all(w["difficulty"] == "hard" for w in neutrals))
+        neutral_names = " | ".join(
+            str(w["name"]).casefold() + " " + " ".join(w["aliases"]).casefold() for w in neutrals
+        )
+        for banned in (
+            "medallion of courage", "trusty shovel", "philosopher", "pupil",
+            "ocean heart", "royal jelly", "spell prism",
+        ):
+            self.assertNotIn(banned, neutral_names, banned)
+        all_text = " ".join(
+            str(w["name"]).casefold() + " " + " ".join(w["aliases"]).casefold() for w in CROCODILE_WORDS
+        )
+        for banned in (
+            "medallion of courage", "trusty shovel", "philosopher", "pupil",
+            "ocean heart", "royal jelly", "spell prism", "necronomicon", "stout shield",
+            "poor man", "iron talon", "ring of aquila",
+        ):
+            self.assertNotIn(banned, all_text, banned)
+
+    def test_aliases_accept_slang_spelling_and_normalization(self) -> None:
+        cases = {
+            "euls_scepter": [
+                "еул", "ЕУЛ", "  еул  ", "Eul's Scepter of Divinity", "euls scepter of divinity",
+                "Eul’s Scepter of Divinity!", "EUL'S SCEPTER OF DIVINITY", "eul", "euls", "юл", "еулс",
+            ],
+            "abyssal_blade": [
+                "абик", "АБИК", "абисал", "Абисал!", "абиссал", "Абиссал", "Abissal", "abissal",
+                "Abyssal Blade", "abyssal blade", "абизал", "абиссал блейд", "Абик!",
+            ],
+            "aegis": ["аегис", "Аегис", "Aegis of the Immortal", "aegis", "эгида", "Эгида"],
+            "aghanims_scepter": ["аган", "Aghanim's Scepter", "aghanims scepter", "Аган!"],
+            "linkens_sphere": ["линка", "Linken's Sphere", "linkens sphere", "линкенс сфера"],
+            "io": ["ио", "Ио", "io", "IO", "висп", "Wisp"],
+            "smoke_of_deceit": ["смок", "Smoke of Deceit"],
+            "ghost_scepter": ["гост", "Ghost Scepter"],
+            "lotus_orb": ["лотус", "Lotus Orb"],
+            "pudge": ["пудж", "Pudge", "мясник"],
+            "drum_of_endurance": ["драм", "барабан", "Drum of Endurance"],
+            "misclick": ["миссклик", "misclick", "Мисклик"],
+        }
+        for wid, guesses in cases.items():
+            word = CROCODILE_BY_ID[wid]
+            for guess in guesses:
+                with self.subTest(word=wid, guess=guess):
+                    self.assertTrue(is_correct_guess(word, guess))
+        # слишком короткие/другие слова не принимаются
+        self.assertFalse(is_correct_guess(CROCODILE_BY_ID["euls_scepter"], "еу"))
+        self.assertFalse(is_correct_guess(CROCODILE_BY_ID["abyssal_blade"], "аби"))
+        self.assertFalse(is_correct_guess(CROCODILE_BY_ID["pudge"], ""))
+        self.assertFalse(is_correct_guess(CROCODILE_BY_ID["pudge"], "   !!! "))
+        self.assertFalse(is_correct_guess(CROCODILE_BY_ID["pudge"], "Акс"))
+        self.assertFalse(is_correct_guess(CROCODILE_BY_ID["euls_scepter"], "Eul's Scepter of Ice"))
+        self.assertFalse(is_correct_guess(CROCODILE_BY_ID["euls_scepter"], "Eul's Scepter of"))
+
+    def test_normalize_answer_and_public_word(self) -> None:
+        self.assertEqual(normalize_answer("  Eul’s  Scepter of Divinity! "), "euls scepter of divinity")
+        self.assertEqual(normalize_answer("Ёлка, ёж и ЁЖИК"), "елка еж и ежик")
+        self.assertEqual(normalize_answer("Aghanim's_Scepter"), "aghanims scepter")
+        self.assertEqual(normalize_answer("..."), "")
+        word = CROCODILE_BY_ID["euls_scepter"]
+        pub = public_word(word)
+        self.assertEqual(pub, {
+            "id": "euls_scepter",
+            "name": "Еул (Eul's Scepter of Divinity)",
+            "category": "items",
+            "category_label": "Предметы",
+            "difficulty": "hard",
+            "difficulty_label": "Сложный",
+        })
+        self.assertNotIn("accepted", pub)
+        self.assertNotIn("aliases", pub)
+
+    def test_clue_violation_rules(self) -> None:
+        b = CROCODILE_BY_ID
+        # точное слово, однокоренные, синонимы и английские варианты запрещены
+        for text in (
+            "Пудж", "пуджа", "пуджик", "Pudge", "PUDGE", "Это мясник с крюком",
+            "ну пудж!", "пуджем", "пуджей",
+        ):
+            self.assertTrue(clue_violates(b["pudge"], text), text)
+        # обычные слова и окончания вне списка не блокируются
+        for text in ("пудинг", "крюк и мясо", "Толстый герой с крюком", "топор"):
+            self.assertFalse(clue_violates(b["pudge"], text), text)
+        # фразы-синонимы из нескольких слов
+        self.assertTrue(clue_violates(b["euls_scepter"], "Это eul's scepter of divinity"))
+        self.assertTrue(clue_violates(b["euls_scepter"], "просто еул"))
+        self.assertTrue(clue_violates(b["euls_scepter"], "еулс"))
+        self.assertTrue(clue_violates(b["euls_scepter"], "еула"))
+        self.assertFalse(clue_violates(b["euls_scepter"], "еулка"))
+        self.assertFalse(clue_violates(b["euls_scepter"], "скипетр"))
+        self.assertTrue(clue_violates(b["aegis"], "украл аегис"))
+        self.assertTrue(clue_violates(b["aegis"], "эгида"))
+        self.assertFalse(clue_violates(b["aegis"], "щит"))
+        self.assertTrue(clue_violates(b["drum_of_endurance"], "Драм"))
+        self.assertTrue(clue_violates(b["drum_of_endurance"], "барабан"))
+        self.assertFalse(clue_violates(b["drum_of_endurance"], "драмка"))
+        self.assertFalse(clue_violates(b["drum_of_endurance"], "барабанит"))
+        # короткие алиасы из двух букв ловятся только целиком
+        self.assertTrue(clue_violates(b["io"], "ио"))
+        self.assertTrue(clue_violates(b["io"], "io"))
+        self.assertTrue(clue_violates(b["io"], "висп"))
+        self.assertFalse(clue_violates(b["io"], "ион"))
+        self.assertTrue(clue_violates(b["crystal_maiden"], "cm"))
+        self.assertFalse(clue_violates(b["crystal_maiden"], "cmy"))
+        self.assertFalse(clue_violates(b["crystal_maiden"], "комната"))
+        self.assertTrue(clue_violates(b["crystal_maiden"], "кристалка"))
+        self.assertTrue(clue_violates(b["anti_mage"], "am"))
+        self.assertFalse(clue_violates(b["anti_mage"], "among"))
+        # пустой текст подсказкой не считается
+        self.assertFalse(clue_violates(b["pudge"], ""))
+        self.assertFalse(clue_violates(b["pudge"], "   ...  "))
+
+
+# ====================================================================== #
+#  Режим «Dota-крокодил»                                                 #
+# ====================================================================== #
+
+def start_croc(store: GameStore, code: str, players: list[dict], *, switch_mode: bool = True) -> dict:
+    """Переключает комнату в «Dota-крокодил» и запускает игру."""
+    if switch_mode:
+        store.set_mode(code, players[0]["id"], players[0]["token"], "croc")
+    return store.start_round(code, players[0]["id"], players[0]["token"])
+
+
+def croc_explainer(players: list[dict], st: dict) -> dict:
+    return next(p for p in players if p["id"] == st["croc_explainer_id"])
+
+
+def croc_guessers(players: list[dict], st: dict) -> list[dict]:
+    return [p for p in players if p["id"] != st["croc_explainer_id"]]
+
+
+def croc_secret_word(store: GameStore, code: str, players: list[dict], st: dict) -> dict:
+    """Секретное слово хода — читаем из состояния ведущего."""
+    expl = croc_explainer(players, st)
+    est = store.get_state(code, expl["id"], expl["token"])
+    return est["you"]["croc_word"]
+
+
+def store_scores(store: GameStore, code: str) -> dict[str, int]:
+    """Набранные очки игроков комнаты (только ненулевые)."""
+    room = store._rooms[code]
+    return {p.id: p.score for p in room.players if p.score}
+
+
+def croc_correct_variant(word: dict, index: int = 0) -> str:
+    """Вариант верного ответа с другим регистром, пробелами и пунктуацией."""
+    alias = str(CROCODILE_BY_ID[word["id"]]["accepted"][index])
+    return "  " + alias.upper() + "! "
+
+
+class CrocModeTests(unittest.TestCase):
+    def _croc_room(self, count: int = 3, theme_index: int = 0):
+        rng = ScriptedRng(theme_index=theme_index, spy_index=0, random_value=0.0)
+        store, clock = make_store(rng=rng)
+        code, players = make_room(store, count)
+        st = start_croc(store, code, players)
+        return store, clock, code, players, rng, st
+
+    # ------------------------------------------------------------------ #
+    #  Выбор игры и старт                                                  #
+    # ------------------------------------------------------------------ #
+
+    def test_set_mode_croc_host_only_and_switch(self) -> None:
+        store, _ = make_store()
+        code, players = make_room(store, 3)
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, players[1]["id"], players[1]["token"], "croc")
+        self.assertEqual(ctx.exception.code, "forbidden")
+        for bad in ("", "CROC", "crocodile", "dota-croc", None, 7, ["croc"]):
+            with self.assertRaises(GameError) as ctx:
+                store.set_mode(code, players[0]["id"], players[0]["token"], bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), bad)
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "croc")
+        self.assertEqual(st["mode"], "croc")
+        self.assertEqual(st["mode_label"], "Dota-крокодил")
+        self.assertEqual(st["phase"], "lobby")
+        # та же игра повторно — без сброса очков
+        room = store._rooms[code]
+        room.players[0].score = 4
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "croc")
+        self.assertEqual(st["players"][0]["score"], 4)
+        # смена игры сбрасывает очки и номер раунда
+        room.round_number = 2
+        st = store.set_mode(code, players[0]["id"], players[0]["token"], "spy")
+        self.assertEqual(st["mode"], "spy")
+        self.assertEqual(st["players"][0]["score"], 0)
+        self.assertEqual(room.round_number, 0)
+        store.set_mode(code, players[0]["id"], players[0]["token"], "croc")
+        start_croc(store, code, players, switch_mode=False)
+        for other_mode in ("spy", "facts", "whoami", "croc"):
+            with self.assertRaises(GameError) as ctx:
+                store.set_mode(code, players[0]["id"], players[0]["token"], other_mode)
+            self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_croc_start_requires_host_and_min_players(self) -> None:
+        store, _ = make_store(rng=ScriptedRng(theme_index=0, spy_index=0))
+        code, players = make_room(store, 2)
+        store.set_mode(code, players[0]["id"], players[0]["token"], "croc")
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(ctx.exception.code, "not_enough_players")
+        code2, players2 = make_room(store, 3, prefix="Q")
+        store.set_mode(code2, players2[0]["id"], players2[0]["token"], "croc")
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code2, players2[1]["id"], players2[1]["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.start_round(code2, players2[0]["id"], players2[0]["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["round_number"], 1)
+        self.assertEqual(st["croc_total"], CROC_WORDS_PER_GAME)
+        self.assertEqual(st["croc_turn"], 1)
+        self.assertEqual(st["croc_total"], 5)
+        self.assertEqual(st["croc_explainer_id"], players2[0]["id"])
+        self.assertEqual(st["croc_explainer_name"], "Q0")
+        self.assertEqual(st["croc_feed"], [])
+        self.assertIsNone(st["croc_word"])
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertIsNone(st["croc_guessed_by_name"])
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertIsNone(st["croc_winner_id"])
+        self.assertEqual(st["croc_summary"], [])
+        self.assertEqual(st["croc_constraints"], {
+            "words_per_game": CROC_WORDS_PER_GAME,
+            "clue_seconds": CROC_CLUE_SECONDS,
+            "reveal_seconds": CROC_REVEAL_SECONDS,
+            "clue_max_len": CROC_CLUE_MAX_LEN,
+            "guess_max_len": CROC_GUESS_MAX_LEN,
+            "points_guesser": CROC_POINTS_GUESSER,
+            "points_explainer": CROC_POINTS_EXPLAINER,
+        })
+        self.assertEqual(CROC_PHASES, ("croc_clue", "croc_reveal"))
+        self.assertEqual((CROC_WORDS_PER_GAME, CROC_CLUE_SECONDS, CROC_REVEAL_SECONDS), (5, 90, 20))
+        self.assertEqual((CROC_CLUE_MAX_LEN, CROC_GUESS_MAX_LEN), (160, 60))
+        self.assertEqual((CROC_POINTS_GUESSER, CROC_POINTS_EXPLAINER), (2, 1))
+        # темы не расходуются, шпионских/фактовых/«кто я» полей нет
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))
+        self.assertEqual(store.used_theme_ids(), [])
+        self.assertIsNone(st["theme"])
+        self.assertIsNone(st["spy_id"])
+        self.assertEqual(st["facts_summary"], [])
+        self.assertEqual(st["whoami_candidates"], [])
+        # начать игру может только хост; повторно в активной игре — нельзя
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code2, players2[1]["id"], players2[1]["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code2, players2[0]["id"], players2[0]["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_croc_start_five_distinct_words_and_word_privacy(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        expl = players[0]
+        self.assertEqual(st["croc_explainer_id"], expl["id"])
+        word = croc_secret_word(store, code, players, st)
+        # pool[0], затем pool[0] без выбранного и т.д. — первые пять слов колоды
+        self.assertEqual([w["id"] for w in CROCODILE_WORDS[:5]],
+                         ["pudge", "axe", "sniper", "crystal_maiden", "juggernaut"])
+        self.assertEqual(word["id"], "pudge")
+        self.assertEqual(word, public_word(CROCODILE_WORDS[0]))
+        self.assertEqual(set(word), {"id", "name", "category", "category_label", "difficulty", "difficulty_label"})
+        self.assertIs(st["you"]["is_croc_explainer"], True)
+        self.assertEqual(st["you"]["croc_word"], word)
+        self.assertIsNone(st["croc_word"])
+        # даже ведущему не отдаётся список принятых ответов
+        self.assertNotIn("accepted", json.dumps(st, ensure_ascii=False))
+        self.assertNotIn("aliases", json.dumps(st, ensure_ascii=False))
+        ru, en = word["name"].rsplit(" (", 1)
+        en = en[:-1]
+        for p in players[1:]:
+            gst = store.get_state(code, p["id"], p["token"])
+            self.assertEqual(gst["phase"], "croc_clue")
+            self.assertIs(gst["you"]["is_croc_explainer"], False)
+            self.assertIsNone(gst["you"]["croc_word"])
+            self.assertIsNone(gst["croc_word"])
+            self.assertEqual(gst["croc_explainer_id"], expl["id"])
+            self.assertEqual(gst["croc_explainer_name"], "P0")
+            blob = json.dumps(gst, ensure_ascii=False)
+            for needle in (word["name"], ru, en, word["id"], "accepted", "aliases"):
+                self.assertNotIn(needle, blob, needle)
+
+    # ------------------------------------------------------------------ #
+    #  Подсказки                                                           #
+    # ------------------------------------------------------------------ #
+
+    def test_croc_clue_validation_mistake_and_feed(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        expl = players[0]
+        guesser, other = players[1], players[2]
+        # подсказывать может только ведущий
+        for p in (guesser, other):
+            with self.assertRaises(GameError) as ctx:
+                store.submit_croc_clue(code, p["id"], p["token"], "Толстый герой с крюком")
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        # валидация текста подсказки
+        for bad in (None, 5, ["x"], {"text": "x"}, "", "   ", "\n\t", "x" * (CROC_CLUE_MAX_LEN + 1)):
+            with self.assertRaises(GameError) as ctx:
+                store.submit_croc_clue(code, expl["id"], expl["token"], bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), repr(bad))
+        # слово, однокоренные и алиасы называть нельзя
+        word = croc_secret_word(store, code, players, st)
+        ru, en = word["name"].rsplit(" (", 1)
+        en = en[:-1]
+        for text in (
+            word["name"], ru, en, word["name"].upper(), "ну " + ru + "!",
+            ru + "а", "это " + str(CROCODILE_BY_ID[word["id"]]["accepted"][0]).upper(),
+        ):
+            with self.assertRaises(GameError) as ctx:
+                store.submit_croc_clue(code, expl["id"], expl["token"], text)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("word_in_clue", 400), text)
+        self.assertEqual(st["croc_feed"], [])
+        self.assertEqual(store._rooms[code].phase, "croc_clue")
+        # корректная подсказка: пробелы и переводы строк нормализуются
+        st = store.submit_croc_clue(
+            code, expl["id"], expl["token"],
+            "  Толстый\n герой\tс крюком — ищи   его на линии!  ",
+        )
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(len(st["croc_feed"]), 1)
+        item = st["croc_feed"][0]
+        self.assertEqual(item["id"], 1)
+        self.assertEqual(item["kind"], "clue")
+        self.assertEqual(item["author_id"], expl["id"])
+        self.assertEqual(item["author_name"], "P0")
+        self.assertEqual(item["text"], "Толстый герой с крюком — ищи его на линии!")
+        # лента одинакова для всех, секретов в ней нет
+        gst = store.get_state(code, guesser["id"], guesser["token"])
+        self.assertEqual(gst["croc_feed"], st["croc_feed"])
+        self.assertIsNone(gst["you"]["croc_word"])
+        # ровно 160 символов можно, id подсказок растут
+        exact = "а" * CROC_CLUE_MAX_LEN
+        st = store.submit_croc_clue(code, expl["id"], expl["token"], exact)
+        self.assertEqual(st["croc_feed"][-1]["text"], exact)
+        self.assertEqual([x["id"] for x in st["croc_feed"]], [1, 2])
+        self.assertEqual([x["kind"] for x in st["croc_feed"]], ["clue", "clue"])
+        # очки за подсказки не начисляются
+        self.assertEqual(store_scores(store, code), {})
+        self.assertEqual(st["round_points"], [])
+
+    # ------------------------------------------------------------------ #
+    #  Догадки                                                             #
+    # ------------------------------------------------------------------ #
+
+    def test_croc_guess_wrong_correct_scoring_and_next(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        expl, guesser, other = players
+        word = croc_secret_word(store, code, players, st)
+        # ведущий угадывать не может
+        with self.assertRaises(GameError) as ctx:
+            store.guess_croc(code, expl["id"], expl["token"], "Пудж")
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        # валидация догадки
+        for bad in (None, 5, ["x"], "", "   ", "x" * (CROC_GUESS_MAX_LEN + 1)):
+            with self.assertRaises(GameError) as ctx:
+                store.guess_croc(code, guesser["id"], guesser["token"], bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("bad_request", 400), repr(bad))
+        # неверная догадка попадает в ленту, ход продолжается
+        st = store.guess_croc(code, guesser["id"], guesser["token"], "  Кристалка! ")
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(len(st["croc_feed"]), 1)
+        item = st["croc_feed"][0]
+        self.assertEqual((item["id"], item["kind"], item["author_id"], item["author_name"], item["text"]),
+                         (1, "guess", guesser["id"], "P1", "Кристалка!"))
+        self.assertIsNone(st["you"]["croc_word"])  # угадывающий по-прежнему не видит слово
+        self.assertEqual(store_scores(store, code), {})
+        # ещё одна неверная от другого игрока
+        st = store.guess_croc(code, other["id"], other["token"], "Лион")
+        self.assertEqual([x["kind"] for x in st["croc_feed"]], ["guess", "guess"])
+        self.assertEqual(st["croc_feed"][-1]["author_name"], "P2")
+        # максимум 60 символов принимается
+        st = store.guess_croc(code, guesser["id"], guesser["token"], "ы" * CROC_GUESS_MAX_LEN)
+        self.assertEqual(st["croc_feed"][-1]["text"], "ы" * CROC_GUESS_MAX_LEN)
+        self.assertEqual(len(st["croc_feed"]), 3)
+        # верная догадка другим написанием (регистр, пунктуация, пробелы)
+        variant = croc_correct_variant(word)
+        self.assertNotEqual(normalize_answer(variant), normalize_answer(word["name"]))
+        self.assertTrue(is_correct_guess(word, variant))
+        st = store.guess_croc(code, guesser["id"], guesser["token"], variant)
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertEqual(st["croc_guessed_by_id"], guesser["id"])
+        self.assertEqual(st["croc_guessed_by_name"], "P1")
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertEqual(st["croc_word"], word)
+        self.assertEqual(st["croc_explainer_id"], expl["id"])
+        self.assertEqual(st["croc_explainer_name"], "P0")
+        feed = st["croc_feed"]
+        self.assertEqual(len(feed), 4)
+        self.assertEqual((feed[-1]["kind"], feed[-1]["author_id"], feed[-1]["author_name"], feed[-1]["text"]),
+                         ("correct", guesser["id"], "P1", variant.strip()))
+        # очки: +2 угадавшему, +1 ведущему
+        self.assertEqual(store_scores(store, code), {expl["id"]: 1, guesser["id"]: 2})
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]},
+                         {expl["id"]: 1, guesser["id"]: 2, other["id"]: 0})
+        self.assertEqual(st["round_points"], [])
+        # разгадку и ленту видят все
+        ost = store.get_state(code, other["id"], other["token"])
+        self.assertEqual(ost["phase"], "croc_reveal")
+        self.assertEqual(ost["croc_word"], word)
+        self.assertEqual(ost["croc_guessed_by_id"], guesser["id"])
+        self.assertEqual(ost["croc_guessed_by_name"], "P1")
+        self.assertEqual(ost["croc_feed"], feed)
+        self.assertIs(ost["you"]["is_croc_explainer"], False)
+        # в фазе разгадки подсказки, догадки и пропуск уже не принимаются
+        for fn in (
+            lambda: store.submit_croc_clue(code, expl["id"], expl["token"], "ещё подсказка"),
+            lambda: store.guess_croc(code, other["id"], other["token"], "неверно"),
+            lambda: store.guess_croc(code, guesser["id"], guesser["token"], "неверно"),
+            lambda: store.skip_croc(code, expl["id"], expl["token"]),
+            lambda: store.skip_croc(code, players[0]["id"], players[0]["token"]),
+        ):
+            with self.assertRaises(GameError) as ctx:
+                fn()
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("conflict", 409))
+        # только хост открывает следующее слово
+        for p in (guesser, other):
+            with self.assertRaises(GameError) as ctx:
+                store.next_croc(code, p["id"], p["token"])
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        # хост здесь — ведущий P0; он тоже может нажать «следующее слово»
+        st = store.next_croc(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_turn"], 2)
+        self.assertEqual(st["croc_total"], 5)
+        self.assertEqual(st["croc_feed"], [])
+        self.assertEqual(st["croc_explainer_id"], players[1]["id"])
+        self.assertEqual(st["croc_explainer_name"], "P1")
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertIsNone(st["croc_guessed_by_name"])
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertIsNone(st["croc_word"])
+        self.assertIsNone(st["you"]["croc_word"])
+        self.assertIs(st["you"]["is_croc_explainer"], False)
+        # второе слово — следующее в колоде, его видит новый ведущий
+        word2 = croc_secret_word(store, code, players, st)
+        self.assertEqual(word2["id"], "axe")
+        self.assertEqual(st["you"]["is_croc_explainer"], False)
+        # счёт за прошлое слово сохранился
+        self.assertEqual(store_scores(store, code), {expl["id"]: 1, guesser["id"]: 2})
+
+    # ------------------------------------------------------------------ #
+    #  Пропуск и таймеры                                                   #
+    # ------------------------------------------------------------------ #
+
+    def test_croc_skip_permissions_and_effects(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(4, theme_index=0)
+        expl = players[0]
+        # обычный угадывающий пропустить не может
+        for p in players[1:]:
+            with self.assertRaises(GameError) as ctx:
+                store.skip_croc(code, p["id"], p["token"])
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("forbidden", 403))
+        word = croc_secret_word(store, code, players, st)
+        st = store.submit_croc_clue(code, expl["id"], expl["token"], "Толстый герой с крюком")
+        st = store.skip_croc(code, expl["id"], expl["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertIs(st["croc_skipped"], True)
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertIsNone(st["croc_guessed_by_name"])
+        self.assertEqual(st["croc_word"], word)
+        # подсказка остаётся в ленте разгадки
+        self.assertEqual([x["kind"] for x in st["croc_feed"]], ["clue"])
+        self.assertEqual(st["croc_feed"][0]["text"], "Толстый герой с крюком")
+        self.assertEqual(store_scores(store, code), {})
+        # хост (не ведущий) тоже может пропустить слово
+        st = store.next_croc(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["croc_explainer_id"], players[1]["id"])
+        self.assertEqual(st["croc_turn"], 2)
+        st = store.skip_croc(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertIs(st["croc_skipped"], True)
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertEqual(st["croc_turn"], 2)
+        self.assertEqual(store_scores(store, code), {})
+
+    def test_croc_clue_timeout_and_reveal_autoadvance(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        expl, guesser, other = players
+        word = croc_secret_word(store, code, players, st)
+        st = store.submit_croc_clue(code, expl["id"], expl["token"], "Толстый герой с крюком")
+        # до истечения 90 секунд фаза не меняется
+        clock.advance(CROC_CLUE_SECONDS - 1)
+        st = store.get_state(code, expl["id"], expl["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_turn"], 1)
+        self.assertGreater(st["phase_remaining_ms"], 0)
+        self.assertLessEqual(st["phase_remaining_ms"], 1000)
+        # время вышло — разгадка без очков
+        clock.advance(2)
+        st = store.get_state(code, guesser["id"], guesser["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertIs(st["croc_timed_out"], True)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertIsNone(st["croc_guessed_by_name"])
+        self.assertEqual(st["croc_word"], word)
+        self.assertEqual([x["kind"] for x in st["croc_feed"]], ["clue"])
+        self.assertEqual(store_scores(store, code), {})
+        self.assertLessEqual(st["phase_remaining_ms"], CROC_REVEAL_SECONDS * 1000)
+        self.assertGreater(st["phase_remaining_ms"], (CROC_REVEAL_SECONDS - 1) * 1000)
+        # в разгадке пропуск уже нельзя
+        with self.assertRaises(GameError) as ctx:
+            store.skip_croc(code, expl["id"], expl["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        # через 20 секунд само начинается следующее слово
+        clock.advance(CROC_REVEAL_SECONDS - 1)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertEqual(st["croc_turn"], 1)
+        clock.advance(2)
+        st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_turn"], 2)
+        self.assertEqual(st["croc_explainer_id"], players[1]["id"])
+        self.assertEqual(st["croc_explainer_name"], "P1")
+        self.assertEqual(st["croc_feed"], [])
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIs(st["croc_skipped"], False)
+        self.assertIsNone(st["croc_word"])
+        self.assertEqual(store_scores(store, code), {})
+
+    def test_croc_all_turns_timeout_to_result(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        expl_ids = []
+        for turn in range(1, 6):
+            self.assertEqual(st["phase"], "croc_clue")
+            self.assertEqual(st["croc_turn"], turn)
+            expl = croc_explainer(players, st)
+            expl_ids.append(expl["id"])
+            # в каждом ходе ведущий пишет подсказку, но никто не угадывает
+            st = store.submit_croc_clue(
+                code, expl["id"], expl["token"], f"Подсказка номер {turn}",
+            )
+            self.assertEqual(st["phase"], "croc_clue")
+            clock.advance(CROC_CLUE_SECONDS + 1)
+            st = store.get_state(code, players[0]["id"], players[0]["token"])
+            self.assertEqual(st["phase"], "croc_reveal")
+            self.assertIs(st["croc_timed_out"], True)
+            self.assertIs(st["croc_skipped"], False)
+            self.assertEqual(st["croc_turn"], turn)
+            self.assertEqual(st["croc_feed"][0]["text"], f"Подсказка номер {turn}")
+            clock.advance(CROC_REVEAL_SECONDS + 1)
+            st = store.get_state(code, players[0]["id"], players[0]["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(expl_ids, [players[0]["id"], players[1]["id"], players[2]["id"],
+                                    players[0]["id"], players[1]["id"]])
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["croc_winner_id"])
+        self.assertEqual(st["result_reason"], "Никто не набрал очков — ничья!")
+        self.assertEqual(len(st["croc_summary"]), 5)
+        for i, item in enumerate(st["croc_summary"]):
+            self.assertEqual(item["word_id"], CROCODILE_WORDS[i]["id"])
+            self.assertEqual(item["word_name"], CROCODILE_WORDS[i]["name"])
+            self.assertEqual(item["explainer_id"], expl_ids[i])
+            self.assertEqual(item["explainer_name"], f"P{i % 3}")
+            self.assertIsNone(item["guessed_by_id"])
+            self.assertIsNone(item["guessed_by_name"])
+            self.assertIs(item["timed_out"], True)
+            self.assertIs(item["skipped"], False)
+            self.assertEqual(item["points"], [])
+            self.assertEqual(item["category_label"], CROCODILE_CATEGORIES[CROCODILE_WORDS[i]["category"]])
+            self.assertEqual(item["difficulty_label"], CROCODILE_DIFFICULTIES[CROCODILE_WORDS[i]["difficulty"]])
+        self.assertEqual(st["round_points"], [])
+        self.assertEqual(st["croc_feed"], [])
+        self.assertIsNone(st["croc_word"])
+        self.assertIsNone(st["croc_explainer_id"])
+        self.assertEqual(st["croc_total"], 5)
+        self.assertEqual(st["croc_turn"], 0)
+        self.assertEqual(store_scores(store, code), {})
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))
+        self.assertEqual(store.used_theme_ids(), [])
+
+    # ------------------------------------------------------------------ #
+    #  Очки, итоги и новая игра                                            #
+    # ------------------------------------------------------------------ #
+
+    def test_croc_scoring_winner_summary_and_next_game(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        p0, p1, p2 = players
+
+        def win_turn(guesser: dict) -> dict:
+            nonlocal st
+            word = croc_secret_word(store, code, players, st)
+            st = store.guess_croc(code, guesser["id"], guesser["token"], croc_correct_variant(word))
+            self.assertEqual(st["phase"], "croc_reveal")
+            st = store.next_croc(code, p0["id"], p0["token"])
+            return word
+
+        # ход 1: ведёт P0, угадывает P1 → P1 +2, P0 +1
+        self.assertEqual(st["croc_explainer_id"], p0["id"])
+        w1 = win_turn(p1)
+        # ход 2: ведёт P1, угадывает P2 → P2 +2, P1 +1
+        self.assertEqual(st["croc_explainer_id"], p1["id"])
+        self.assertEqual(st["croc_turn"], 2)
+        word2 = croc_secret_word(store, code, players, st)
+        self.assertEqual((word2["id"], word2["name"]), ("axe", "Акс (Axe)"))
+        st = store.guess_croc(code, p2["id"], p2["token"], "  Акс! ")  # полное русское название тоже принимается
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertEqual(st["croc_guessed_by_id"], p2["id"])
+        w2 = word2
+        st = store.next_croc(code, p0["id"], p0["token"])
+        # ход 3: ведёт P2, угадывает P0 → P0 +2, P2 +1
+        self.assertEqual(st["croc_explainer_id"], p2["id"])
+        w3 = win_turn(p0)
+        # ход 4: снова ведёт P0, угадывает P1 → P1 +2, P0 +1
+        self.assertEqual(st["croc_explainer_id"], p0["id"])
+        w4 = win_turn(p1)
+        # ход 5: ведёт P1, никто не успевает — таймаут
+        self.assertEqual(st["croc_explainer_id"], p1["id"])
+        self.assertEqual(st["croc_turn"], 5)
+        w5 = croc_secret_word(store, code, players, st)
+        clock.advance(CROC_CLUE_SECONDS + 1)
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertIs(st["croc_timed_out"], True)
+        self.assertEqual(st["croc_word"], w5)
+        self.assertEqual({x["id"] for x in [w1, w2, w3, w4, w5]}, {str(w["id"]) for w in CROCODILE_WORDS[:5]})
+        self.assertEqual(len({w["id"] for w in [w1, w2, w3, w4, w5]}), 5)
+        st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        # P0: 1+2+1=4, P1: 2+1+2=5, P2: 2+1=3 → победил P1
+        scores = {p["id"]: p["score"] for p in st["players"]}
+        self.assertEqual(scores, {p0["id"]: 4, p1["id"]: 5, p2["id"]: 3})
+        self.assertEqual(st["winner"], p1["id"])
+        self.assertEqual(st["croc_winner_id"], p1["id"])
+        self.assertEqual(st["result_reason"], "Победил P1: 5 очков за игру!")
+        self.assertEqual({r["id"]: r["points"] for r in st["round_points"]},
+                         {p0["id"]: 4, p1["id"]: 5, p2["id"]: 3})
+        summary = st["croc_summary"]
+        self.assertEqual(len(summary), 5)
+        self.assertEqual([x["guessed_by_id"] for x in summary],
+                         [p1["id"], p2["id"], p0["id"], p1["id"], None])
+        self.assertEqual([x["guessed_by_name"] for x in summary],
+                         ["P1", "P2", "P0", "P1", None])
+        self.assertEqual([x["explainer_id"] for x in summary],
+                         [p0["id"], p1["id"], p2["id"], p0["id"], p1["id"]])
+        self.assertEqual([x["explainer_name"] for x in summary], ["P0", "P1", "P2", "P0", "P1"])
+        self.assertEqual([x["word_id"] for x in summary],
+                         ["pudge", "axe", "sniper", "crystal_maiden", "juggernaut"])
+        self.assertEqual([x["timed_out"] for x in summary], [False, False, False, False, True])
+        self.assertEqual([x["skipped"] for x in summary], [False, False, False, False, False])
+        self.assertEqual(
+            [{p["id"]: p["points"] for p in x["points"]} for x in summary],
+            [
+                {p1["id"]: 2, p0["id"]: 1},
+                {p2["id"]: 2, p1["id"]: 1},
+                {p0["id"]: 2, p2["id"]: 1},
+                {p1["id"]: 2, p0["id"]: 1},
+                {},
+            ],
+        )
+        # новая игра из итогов: счёт копится, номер раунда растёт, прошлые итоги очищены
+        st2 = store.start_round(code, p0["id"], p0["token"])
+        self.assertEqual(st2["phase"], "croc_clue")
+        self.assertEqual(st2["round_number"], 2)
+        self.assertEqual(st2["croc_turn"], 1)
+        self.assertEqual(st2["croc_total"], 5)
+        self.assertEqual(st2["croc_summary"], [])
+        self.assertIsNone(st2["croc_winner_id"])
+        self.assertEqual(st2["round_points"], [])
+        self.assertEqual(st2["croc_feed"], [])
+        self.assertIsNone(st2["croc_word"])
+        self.assertEqual(st2["croc_explainer_id"], p0["id"])
+        self.assertEqual({p["id"]: p["score"] for p in st2["players"]}, scores)
+        self.assertEqual(st2["themes_left"], len(TEST_THEMES))
+        self.assertEqual(store.used_theme_ids(), [])
+        # во второй игре очки за игру считаются заново
+        self.assertEqual([r for r in st2["round_points"]], [])
+
+    def test_croc_tie_result(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        p0, p1, p2 = players
+        # P0 ведёт — угадывает P1; P1 ведёт — угадывает P2; P2 ведёт — угадывает P0
+        for guesser in (p1, p2, p0):
+            word = croc_secret_word(store, code, players, st)
+            st = store.guess_croc(code, guesser["id"], guesser["token"], croc_correct_variant(word))
+            self.assertEqual(st["phase"], "croc_reveal")
+            st = store.next_croc(code, p0["id"], p0["token"])
+        # ходы 4 и 5 пропускает хост
+        for _ in range(2):
+            self.assertEqual(st["phase"], "croc_clue")
+            st = store.skip_croc(code, p0["id"], p0["token"])
+            self.assertEqual(st["phase"], "croc_reveal")
+            self.assertIs(st["croc_skipped"], True)
+            st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual({p["id"]: p["score"] for p in st["players"]},
+                         {p0["id"]: 3, p1["id"]: 3, p2["id"]: 3})
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["croc_winner_id"])
+        self.assertEqual(st["result_reason"], "Ничья: P0, P1, P2 — по 3 очка за игру!")
+        self.assertEqual({r["id"]: r["points"] for r in st["round_points"]},
+                         {p0["id"]: 3, p1["id"]: 3, p2["id"]: 3})
+        self.assertEqual([x["skipped"] for x in st["croc_summary"]],
+                         [False, False, False, True, True])
+
+    # ------------------------------------------------------------------ #
+    #  Выход игроков                                                       #
+    # ------------------------------------------------------------------ #
+
+    def test_croc_leave_cancels_when_too_few_players(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        p0, p1, p2 = players
+        st = store.submit_croc_clue(code, p0["id"], p0["token"], "Толстый герой с крюком")
+        res = store.leave_room(code, p1["id"], p1["token"])
+        self.assertEqual(res, {"left": True, "closed": False})
+        room = store._rooms[code]
+        self.assertEqual(room.phase, "lobby")
+        self.assertEqual(len(room.players), 2)
+        self.assertEqual(room.host_id, p0["id"])
+        st = store.get_state(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertIn("Игра отменена", st["notice"])
+        self.assertEqual(st["croc_feed"], [])
+        self.assertIsNone(st["croc_explainer_id"])
+        self.assertIsNone(st["croc_explainer_name"])
+        self.assertIsNone(st["croc_word"])
+        self.assertEqual(st["croc_total"], 0)
+        self.assertEqual(st["croc_turn"], 0)
+        self.assertEqual(st["croc_summary"], [])
+        self.assertIsNone(st["you"]["croc_word"])
+        self.assertIs(st["you"]["is_croc_explainer"], None)
+        self.assertEqual([p["name"] for p in st["players"]], ["P0", "P2"])
+        self.assertEqual(store_scores(store, code), {})
+        # с двумя игроками новую игру не начать
+        with self.assertRaises(GameError) as ctx:
+            store.start_round(code, p0["id"], p0["token"])
+        self.assertEqual(ctx.exception.code, "not_enough_players")
+        # вернулся третий — можно снова играть
+        joined = store.join_room(code, "P3")
+        st = store.start_round(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_total"], 5)
+        self.assertEqual(st["themes_left"], len(TEST_THEMES))
+        self.assertIn(joined["player_id"], {p["id"] for p in st["players"]})
+
+    def test_croc_leave_guesser_continues_and_rotates(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(4, theme_index=0)
+        p0, p1, p2, p3 = players
+        # P0 ведёт; обычный угадывающий P1 выходит — игра продолжается
+        res = store.leave_room(code, p1["id"], p1["token"])
+        self.assertEqual(res, {"left": True, "closed": False})
+        room = store._rooms[code]
+        self.assertEqual(room.phase, "croc_clue")
+        self.assertEqual(len(room.players), 3)
+        self.assertEqual(room.croc_explainer_id, p0["id"])
+        self.assertEqual(room.croc_order, [p0["id"], p2["id"], p3["id"]])
+        # выбывший больше не может писать догадки и подсказки
+        for fn in (
+            lambda: store.guess_croc(code, p1["id"], p1["token"], "Пудж"),
+            lambda: store.submit_croc_clue(code, p1["id"], p1["token"], "Толстый герой с крюком"),
+        ):
+            with self.assertRaises(GameError) as ctx:
+                fn()
+            self.assertEqual(ctx.exception.code, "session_lost")
+        self.assertEqual(store_scores(store, code), {})
+        st = store.submit_croc_clue(code, p0["id"], p0["token"], "Толстый герой с крюком")
+        st = store.skip_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertIs(st["croc_skipped"], True)
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertEqual(st["croc_feed"][0]["author_id"], p0["id"])
+        # дальше ведущие по кругу без выбывшего: P2, P3, P0
+        st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual((st["phase"], st["croc_turn"]), ("croc_clue", 2))
+        self.assertEqual(st["croc_explainer_id"], p2["id"])
+        self.assertEqual(st["croc_explainer_name"], "P2")
+        st = store.skip_croc(code, p2["id"], p2["token"])
+        st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["croc_explainer_id"], p3["id"])
+        self.assertEqual(st["croc_turn"], 3)
+        st = store.skip_croc(code, p3["id"], p3["token"])
+        st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["croc_explainer_id"], p0["id"])
+        self.assertEqual(st["croc_turn"], 4)
+        self.assertNotIn(p1["id"], [p["id"] for p in st["players"]])
+        self.assertEqual(store_scores(store, code), {})
+
+    def test_croc_leave_explainer_reveals_skipped_and_host_moves(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(4, theme_index=0)
+        p0, p1, p2, p3 = players
+        word = croc_secret_word(store, code, players, st)
+        st = store.submit_croc_clue(code, p0["id"], p0["token"], "Толстый герой с крюком")
+        # ведущий (он же хост) выходит — слово раскрывается без очков
+        res = store.leave_room(code, p0["id"], p0["token"])
+        self.assertEqual(res, {"left": True, "closed": False})
+        room = store._rooms[code]
+        self.assertEqual(room.phase, "croc_reveal")
+        self.assertEqual(len(room.players), 3)
+        self.assertEqual(room.host_id, p1["id"])
+        self.assertEqual(room.croc_order, [p1["id"], p2["id"], p3["id"]])
+        st = store.get_state(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        self.assertIs(st["you"]["is_host"], True)
+        self.assertIs(st["croc_skipped"], True)
+        self.assertIs(st["croc_timed_out"], False)
+        self.assertIsNone(st["croc_guessed_by_id"])
+        self.assertIsNone(st["croc_guessed_by_name"])
+        self.assertEqual(st["croc_explainer_id"], p0["id"])
+        self.assertEqual(st["croc_explainer_name"], "P0")
+        self.assertEqual(st["croc_word"], word)
+        self.assertEqual([x["kind"] for x in st["croc_feed"]], ["clue"])
+        self.assertEqual(st["croc_feed"][0]["author_name"], "P0")
+        self.assertNotIn(p0["id"], [p["id"] for p in st["players"]])
+        self.assertEqual(store_scores(store, code), {})
+        self.assertEqual(st["round_points"], [])
+        # новый хост открывает следующее слово; порядок [P1, P2, P3], индекс 1 → P2
+        st = store.next_croc(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_turn"], 2)
+        self.assertEqual(st["croc_explainer_id"], p2["id"])
+        self.assertEqual(st["croc_explainer_name"], "P2")
+        self.assertIs(st["croc_skipped"], False)
+        self.assertEqual(st["croc_feed"], [])
+        # партия доигрывается до итогов
+        for _ in range(4):
+            expl = croc_explainer(players, st)
+            st = store.skip_croc(code, expl["id"], expl["token"])
+            st = store.next_croc(code, p1["id"], p1["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(len(st["croc_summary"]), 5)
+        self.assertEqual(st["croc_summary"][0]["explainer_id"], p0["id"])
+        self.assertEqual(len(st["croc_summary"][0]["points"]), 0)
+        self.assertEqual(st["winner"], "draw")
+        self.assertIsNone(st["croc_winner_id"])
+        self.assertEqual(store_scores(store, code), {})
+
+    def test_croc_leave_during_reveal_keeps_reveal(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(4, theme_index=0)
+        p0, p1, p2, p3 = players
+        st = store.skip_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "croc_reveal")
+        res = store.leave_room(code, p1["id"], p1["token"])
+        self.assertEqual(res, {"left": True, "closed": False})
+        room = store._rooms[code]
+        self.assertEqual(room.phase, "croc_reveal")
+        self.assertEqual(room.croc_order, [p0["id"], p2["id"], p3["id"]])
+        # открыть следующее слово может только хост
+        with self.assertRaises(GameError) as ctx:
+            store.next_croc(code, p2["id"], p2["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "croc_clue")
+        self.assertEqual(st["croc_turn"], 2)
+        self.assertEqual(st["croc_explainer_id"], p2["id"])
+        self.assertEqual(st["croc_feed"], [])
+        # если во время разгадки остаётся меньше 3 игроков — игра отменяется
+        store2, clock2, code2, players2, rng2, st2 = self._croc_room(3, theme_index=0)
+        st2 = store2.skip_croc(code2, players2[0]["id"], players2[0]["token"])
+        self.assertEqual(st2["phase"], "croc_reveal")
+        store2.leave_room(code2, players2[2]["id"], players2[2]["token"])
+        room2 = store2._rooms[code2]
+        self.assertEqual(room2.phase, "lobby")
+        st2 = store2.get_state(code2, players2[0]["id"], players2[0]["token"])
+        self.assertIn("Игра отменена", st2["notice"])
+        self.assertEqual(st2["croc_summary"], [])
+
+    # ------------------------------------------------------------------ #
+    #  Возврат в лобби и совместимость со старыми играми                  #
+    # ------------------------------------------------------------------ #
+
+    def test_croc_to_lobby_and_switch_back_to_spy(self) -> None:
+        store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+        p0, p1, p2 = players
+        # до итогов в лобби и менять игру нельзя
+        with self.assertRaises(GameError) as ctx:
+            store.to_lobby(code, p0["id"], p0["token"])
+        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(GameError) as ctx:
+            store.set_mode(code, p0["id"], p0["token"], "spy")
+        self.assertEqual(ctx.exception.code, "conflict")
+        # доигрываем партию пропусками
+        for _ in range(5):
+            expl = croc_explainer(players, st)
+            st = store.skip_croc(code, expl["id"], expl["token"])
+            self.assertEqual(st["phase"], "croc_reveal")
+            st = store.next_croc(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "result")
+        self.assertEqual(len(st["croc_summary"]), 5)
+        self.assertTrue(all(x["skipped"] for x in st["croc_summary"]))
+        # в итогах ходы крокодила и смена режима недоступны
+        for fn in (
+            lambda: store.submit_croc_clue(code, p0["id"], p0["token"], "ещё"),
+            lambda: store.guess_croc(code, p1["id"], p1["token"], "Пудж"),
+            lambda: store.skip_croc(code, p0["id"], p0["token"]),
+            lambda: store.next_croc(code, p0["id"], p0["token"]),
+            lambda: store.set_mode(code, p0["id"], p0["token"], "spy"),
+        ):
+            with self.assertRaises(GameError) as ctx:
+                fn()
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("conflict", 409))
+        # в лобби только хост
+        with self.assertRaises(GameError) as ctx:
+            store.to_lobby(code, p1["id"], p1["token"])
+        self.assertEqual(ctx.exception.code, "forbidden")
+        st = store.to_lobby(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "lobby")
+        self.assertEqual(st["croc_summary"], [])
+        self.assertEqual(st["croc_feed"], [])
+        self.assertEqual(st["croc_total"], 0)
+        self.assertIsNone(st["croc_explainer_id"])
+        self.assertIsNone(st["croc_winner_id"])
+        # переключаемся обратно на «Кто шпион?» — игра работает как раньше
+        st = store.set_mode(code, p0["id"], p0["token"], "spy")
+        self.assertEqual(st["mode_label"], "Кто шпион?")
+        self.assertEqual(st["round_number"], 0)
+        st = store.start_round(code, p0["id"], p0["token"])
+        room = store._rooms[code]
+        self.assertEqual(st["phase"], "playing")
+        self.assertEqual(room.mode, "spy")
+        self.assertIsNone(st["you"]["theme"])  # шпион темы не видит
+        self.assertEqual(st["you"]["role"], "spy")
+        self.assertIn(room.spy_id, {p["id"] for p in players})
+        civ = next(p for p in players if p["id"] != room.spy_id)
+        cst = store.get_state(code, civ["id"], civ["token"])
+        self.assertEqual(cst["you"]["role"], "civilian")
+        self.assertIsNotNone(cst["you"]["theme"])
+        self.assertEqual(cst["you"]["theme"], room.theme)
+        self.assertEqual([p["score"] for p in st["players"]], [0, 0, 0])
+        self.assertEqual(st["croc_total"], 0)
+        self.assertIsNone(st["croc_explainer_id"])
+        self.assertIsNone(st["croc_word"])
+        self.assertIsNone(st["you"]["croc_word"])
+        self.assertIsNone(st["you"]["is_croc_explainer"])
+        self.assertEqual(st["croc_summary"], [])
+        self.assertEqual(st["croc_feed"], [])
+        self.assertEqual(len(store.used_theme_ids()), 1)
+        # завершаем раунд шпиона штатно и возвращаемся в лобби
+        room.phase = "result"
+        st = store.to_lobby(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "lobby")
+        # после шпиона снова включается «Кто я?» и стартует без остатков крокодила
+        st = store.set_mode(code, p0["id"], p0["token"], "whoami")
+        self.assertEqual((st["mode"], st["mode_label"]), ("whoami", "Кто я?"))
+        st = store.start_round(code, p0["id"], p0["token"])
+        self.assertEqual(st["phase"], "whoami_submit")
+        self.assertEqual(st["croc_total"], 0)
+        self.assertEqual(st["croc_feed"], [])
+        self.assertIsNone(st["croc_word"])
+        self.assertIsNone(st["you"]["is_croc_explainer"])
+
+    def test_new_player_cannot_join_mid_croc_game(self) -> None:
+        for stage in ("croc_clue", "croc_reveal"):
+            with self.subTest(stage=stage):
+                store, clock, code, players, rng, st = self._croc_room(3, theme_index=0)
+                if stage == "croc_reveal":
+                    st = store.skip_croc(code, players[0]["id"], players[0]["token"])
                 self.assertEqual(store._rooms[code].phase, stage)
                 with self.assertRaises(GameError) as ctx:
                     store.join_room(code, "Late")

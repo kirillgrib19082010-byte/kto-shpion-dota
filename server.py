@@ -65,6 +65,10 @@ ACTION_ROUTES = {
     "/api/whoami",
     "/api/whoami-vote",
     "/api/whoami-guess",
+    "/api/croc-clue",
+    "/api/croc-guess",
+    "/api/croc-skip",
+    "/api/croc-next",
     "/api/to-lobby",
     "/api/leave",
 }
@@ -281,6 +285,14 @@ class GameRequestHandler(BaseHTTPRequestHandler):
             state = store.vote_whoami(code, player_id, token, data.get("candidate_id"))
         elif path == "/api/whoami-guess":
             state = store.guess_whoami(code, player_id, token, data.get("candidate_id"))
+        elif path == "/api/croc-clue":
+            state = store.submit_croc_clue(code, player_id, token, data.get("text"))
+        elif path == "/api/croc-guess":
+            state = store.guess_croc(code, player_id, token, data.get("guess"))
+        elif path == "/api/croc-skip":
+            state = store.skip_croc(code, player_id, token)
+        elif path == "/api/croc-next":
+            state = store.next_croc(code, player_id, token)
         elif path == "/api/to-lobby":
             state = store.to_lobby(code, player_id, token)
         elif path == "/api/leave":
