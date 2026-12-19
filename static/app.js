@@ -10,6 +10,7 @@
 
   var SESSION_KEY = 'spyDotaSession_v1';
   var NAME_KEY = 'spyDotaName_v1';
+  var CONSENT_KEY = 'spyDotaAnalyticsConsent_v1';
   var POLL_MS = 850;
   var CROC_POLL_MS = 450;
   // Палитра кисти «Dota-крокодила»; индекс 7 — ластик (белый цвет доски).
@@ -18,6 +19,8 @@
 
   var state = {
     info: null,
+    pixelId: '',
+    analyticsReady: false,
     session: null,
     room: null,
     deadline: 0,
@@ -198,6 +201,12 @@
         handleSessionLost(err.message, s.code);
         return;
       }
+      if (err.code === 'rate_limited') {
+        // Сервер просит сбавить темп опроса — не показываем «нет связи», просто ждём.
+        setOffline(false);
+        schedulePoll(2500);
+        return;
+      }
       setOffline(true);
       schedulePoll(1800);
     });
@@ -328,6 +337,7 @@
       state.session = { code: res.code, player_id: res.player_id, token: res.token };
       saveSession(state.session);
       if (typeof body.name === 'string' && body.name.trim()) storeSet(NAME_KEY, body.name.trim());
+      trackEvent(path === '/api/create' ? 'CreateRoom' : 'JoinRoom');
       applyState(res.state);
       try { history.replaceState(null, '', '/?room=' + encodeURIComponent(res.code)); } catch (e) { /* ignore */ }
       startPolling();
@@ -354,6 +364,7 @@
       if (state.session !== s) return;
       setOffline(false);
       if (res.state) applyState(res.state);
+      if (path === '/api/start') trackEvent('StartRound');
       if (okMsg) toast(okMsg, 'ok');
       if (onResult) { try { onResult(true, res); } catch (e) { /* ignore */ } }
       schedulePoll(400);
@@ -502,6 +513,18 @@
     switch (action) {
       case 'reload-info':
         boot();
+        break;
+      case 'cookie-settings':
+        storeDel(CONSENT_KEY);
+        if (state.pixelId) {
+          if (state.analyticsReady) {
+            location.reload();
+          } else {
+            showConsentBanner(true);
+          }
+        } else {
+          toast('Аналитика на сайте не подключена.', 'ok');
+        }
         break;
       case 'open-rules':
         openModal('Правила игры', rulesHtml());
@@ -892,6 +915,12 @@
     html += '<div class="step-card"><span class="step-num">2</span><div><b>Позови друзей</b><p>Друзья открывают ссылку или вводят код на телефонах — в той же Wi-Fi сети или по общей ссылке.</p></div></div>';
     html += '<div class="step-card"><span class="step-num">3</span><div><b>Играйте</b><p>От 3 до 12 игроков. В лобби хост выбирает игру: «Кто шпион?», «Два факта и ложь», «Кто я?», «Dota-крокодил», «Дота-квиз» или «Кодовые имена». Очки копятся в комнате.</p></div></div>';
     html += '</div>';
+
+    html += '<footer class="home-footer">';
+    html += '<a href="/privacy">Политика конфиденциальности</a>';
+    html += '<a href="/terms">Условия использования</a>';
+    html += '<button type="button" class="link-btn" data-action="cookie-settings">Настройки аналитики</button>';
+    html += '</footer>';
 
     appEl.innerHTML = html;
   }
@@ -3242,6 +3271,11 @@
     document.addEventListener('click', function (ev) {
       var el = ev.target && ev.target.closest ? ev.target.closest('[data-modal-close]') : null;
       if (el) closeModal();
+      var consentBtn = ev.target && ev.target.closest ? ev.target.closest('[data-consent]') : null;
+      if (consentBtn) {
+        ev.preventDefault();
+        setAnalyticsConsent(consentBtn.getAttribute('data-consent') === 'grant');
+      }
     });
 
     document.addEventListener('keydown', function (ev) {
@@ -3259,10 +3293,106 @@
     });
   }
 
+  // ------------------------------------------------------------------ //
+  //  Аналитика (TikTok Pixel) — грузится только с согласия и при        //
+  //  заданном TIKTOK_PIXEL_ID на сервере.                               //
+  // ------------------------------------------------------------------ //
+
+  function pixelIdFromInfo(info) {
+    var a = info && info.analytics;
+    var id = a && typeof a.tiktok_pixel_id === 'string' ? a.tiktok_pixel_id : '';
+    return /^[A-Za-z0-9_-]{1,40}$/.test(id) ? id : '';
+  }
+
+  function showConsentBanner(show) {
+    var el = $('consent-banner');
+    if (el) el.classList.toggle('hidden', !show);
+  }
+
+  function loadTikTokPixel(id) {
+    if (!id || state.analyticsReady) return;
+    var w = window;
+    var ttq = w.ttq = w.ttq || [];
+    if (!ttq._spyInit) {
+      var methods = ['page', 'track', 'identify', 'instances', 'debug', 'on', 'off', 'once',
+        'ready', 'alias', 'group', 'enableCookie', 'disableCookie', 'holdConsent',
+        'revokeConsent', 'grantConsent'];
+      ttq.methods = methods;
+      ttq.setAndDefer = function (target, method) {
+        target[method] = function () { target.push([method].concat(Array.prototype.slice.call(arguments, 0))); };
+      };
+      for (var i = 0; i < methods.length; i++) ttq.setAndDefer(ttq, methods[i]);
+      ttq.instance = function (pid) {
+        var inst = ttq._i[pid] || [];
+        for (var j = 0; j < methods.length; j++) ttq.setAndDefer(inst, methods[j]);
+        return inst;
+      };
+      ttq._spyInit = true;
+    }
+    ttq.load = function (pid, opts) {
+      var base = '//analytics.tiktok.com/i18n/pixel/events.js';
+      ttq._i = ttq._i || {};
+      ttq._i[pid] = ttq._i[pid] || [];
+      ttq._i[pid]._u = base;
+      ttq._t = ttq._t || {};
+      ttq._t[pid] = +new Date();
+      ttq._o = ttq._o || {};
+      ttq._o[pid] = opts || {};
+      ttq._loaded = ttq._loaded || {};
+      if (ttq._loaded[pid]) return;
+      ttq._loaded[pid] = true;
+      var script = document.createElement('script');
+      script.type = 'text/javascript';
+      script.async = true;
+      script.src = base + '?sdkid=' + encodeURIComponent(pid) + '&lib=ttq';
+      var first = document.getElementsByTagName('script')[0];
+      if (first && first.parentNode) first.parentNode.insertBefore(script, first);
+      else document.head.appendChild(script);
+    };
+    ttq.load(id);
+    ttq.page();
+    state.analyticsReady = true;
+  }
+
+  function initAnalytics(info) {
+    var id = pixelIdFromInfo(info);
+    state.pixelId = id;
+    state.analyticsReady = false;
+    if (!id) {
+      showConsentBanner(false);
+      return;
+    }
+    var choice = storeGet(CONSENT_KEY);
+    if (choice === 'granted') {
+      showConsentBanner(false);
+      loadTikTokPixel(id);
+    } else if (choice === 'denied') {
+      showConsentBanner(false);
+    } else {
+      showConsentBanner(true);
+    }
+  }
+
+  function setAnalyticsConsent(grant) {
+    storeSet(CONSENT_KEY, grant ? 'granted' : 'denied');
+    showConsentBanner(false);
+    if (grant && state.pixelId) loadTikTokPixel(state.pixelId);
+  }
+
+  function trackEvent(name, props) {
+    if (!state.analyticsReady) return;
+    try {
+      if (window.ttq && typeof window.ttq.track === 'function') {
+        window.ttq.track(name, props || {});
+      }
+    } catch (e) { /* аналитика не должна ломать игру */ }
+  }
+
   function boot() {
     appEl.innerHTML = '<div class="loading-box"><span class="spinner" aria-hidden="true"></span><span>Загружаем игру…</span></div>';
     api('GET', '/api/info').then(function (info) {
       state.info = info;
+      initAnalytics(info);
       var params = new URLSearchParams(location.search);
       var urlRoom = String(params.get('room') || '').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
       var session = loadSession();

@@ -7,11 +7,15 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import math
 import os
+import re
 import socket
 import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,20 +37,92 @@ def default_port_from_env() -> int:
         if 1 <= value <= 65535:
             return value
     return DEFAULT_PORT
-MAX_BODY = 16384
-
 CSP = (
     "default-src 'self'; img-src 'self' data:; "
     "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
 
+# CSP с TikTok Pixel включается только когда в окружении задан TIKTOK_PIXEL_ID.
+CSP_TIKTOK = (
+    "default-src 'self'; "
+    "img-src 'self' data: https://analytics.tiktok.com https://*.tiktok.com https://*.tiktokv.com; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' https://analytics.tiktok.com https://*.tiktok.com; "
+    "connect-src 'self' https://analytics.tiktok.com https://*.tiktok.com https://*.tiktokv.com; "
+    "frame-src https://*.tiktok.com; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+
+# Защита от флуда: (ёмкость корзины, пополнение токенов в секунду) на IP.
+RATE_LIMITS: dict[str, tuple[float, float]] = {
+    "create": (20.0, 20.0 / 60.0),       # 20 комнат залпом, дальше 20/мин
+    "join": (40.0, 40.0 / 60.0),         # 40 попыток входа залпом, дальше 40/мин
+    "action": (180.0, 3.0),              # игровые действия: 180 залпом, 180/мин
+    "state": (360.0, 40.0),              # опрос состояния: 360 залпом, 2400/мин
+}
+MAX_CONNECTIONS = 256
+REQUEST_TIMEOUT = 20.0
+MAX_BODY = 16384
+
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$")
+PIXEL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+def tiktok_pixel_id() -> str:
+    """ID TikTok Pixel из окружения (пустая строка, если аналитика не подключена)."""
+    raw = os.environ.get("TIKTOK_PIXEL_ID", "").strip()
+    return raw if PIXEL_ID_RE.fullmatch(raw) else ""
+
+
+def build_csp() -> str:
+    return CSP_TIKTOK if tiktok_pixel_id() else CSP
+
+
+def is_hosted() -> bool:
+    """True на облачном хостинге (Render), где локальные Wi-Fi адреса светить не нужно."""
+    return bool(
+        os.environ.get("RENDER")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or os.environ.get("RENDER_SERVICE_ID")
+    )
+
+
+class RateLimiter:
+    """Простой потокобезопасный token bucket по ключу (bucket + IP)."""
+
+    def __init__(self, clock: Any = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._buckets: dict[str, tuple[float, float]] = {}
+
+    def allow(self, key: str, capacity: float, refill_per_second: float,
+              cost: float = 1.0) -> tuple[bool, float]:
+        now = self._clock()
+        with self._lock:
+            if len(self._buckets) > 4096:
+                cutoff = now - 600.0
+                self._buckets = {k: v for k, v in self._buckets.items() if v[1] >= cutoff}
+            tokens, updated = self._buckets.get(key, (capacity, now))
+            elapsed = max(0.0, now - updated)
+            tokens = min(capacity, tokens + elapsed * refill_per_second)
+            if tokens >= cost:
+                self._buckets[key] = (tokens - cost, now)
+                return True, 0.0
+            self._buckets[key] = (tokens, now)
+            retry_after = (cost - tokens) / refill_per_second if refill_per_second > 0 else 60.0
+            return False, max(0.5, retry_after)
+
+
 STATIC_FILES: dict[str, tuple[str, str]] = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/static/og.png": ("og.png", "image/png"),
+    "/privacy": ("privacy.html", "text/html; charset=utf-8"),
+    "/privacy.html": ("privacy.html", "text/html; charset=utf-8"),
+    "/terms": ("terms.html", "text/html; charset=utf-8"),
+    "/terms.html": ("terms.html", "text/html; charset=utf-8"),
 }
 
 ACTION_ROUTES = {
@@ -130,12 +206,57 @@ def _lan_urls(port: int) -> list[str]:
 class GameHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+    request_queue_size = 128
 
     def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler],
-                 store: GameStore, verbose: bool = False) -> None:
+                 store: GameStore, verbose: bool = False,
+                 max_connections: int = MAX_CONNECTIONS,
+                 request_timeout: float = REQUEST_TIMEOUT) -> None:
         self.store = store
         self.verbose = verbose
+        self.request_timeout = request_timeout
+        self.rate_limiter = RateLimiter()
+        self._conn_slots = threading.BoundedSemaphore(max(1, int(max_connections)))
         super().__init__(address, handler)
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        sock, addr = super().get_request()
+        try:
+            sock.settimeout(self.request_timeout)
+        except OSError:
+            pass
+        return sock, addr
+
+    def process_request(self, request: socket.socket, client_address: Any) -> None:
+        # Ограничиваем число одновременных соединений: лишние сразу получают 503,
+        # чтобы медленные клиенты не исчерпали потоки и память инстанса.
+        if not self._conn_slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\nRetry-After: 2\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.close_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_slots.release()
+            raise
+
+    def shutdown_request(self, request: socket.socket) -> None:
+        try:
+            super().shutdown_request(request)
+        finally:
+            self._conn_slots.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class GameRequestHandler(BaseHTTPRequestHandler):
@@ -147,9 +268,12 @@ class GameRequestHandler(BaseHTTPRequestHandler):
 
     def _common_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", build_csp())
 
     def _send_bytes(self, status: int, data: bytes, content_type: str,
                     extra: dict[str, str] | None = None) -> None:
@@ -172,8 +296,78 @@ class GameRequestHandler(BaseHTTPRequestHandler):
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send_bytes(status, data, "application/json; charset=utf-8", extra)
 
-    def _error_json(self, status: int, message: str, code: str = "error") -> None:
-        self._send_json(status, {"ok": False, "error": message, "code": code})
+    def _error_json(self, status: int, message: str, code: str = "error",
+                    extra: dict[str, str] | None = None) -> None:
+        self._send_json(status, {"ok": False, "error": message, "code": code}, extra)
+
+    @staticmethod
+    def _valid_ip(raw: str) -> str:
+        try:
+            return str(ipaddress.ip_address(raw.strip()))
+        except ValueError:
+            return ""
+
+    def _client_ip(self) -> str:
+        # Заголовкам прокси доверяем только на хостинге (или при явном TRUST_PROXY),
+        # иначе локальный клиент мог бы подделать IP и обойти лимит.
+        if (os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL")
+                or os.environ.get("RENDER_SERVICE_ID") or os.environ.get("TRUST_PROXY")):
+            cf_ip = self._valid_ip(self.headers.get("CF-Connecting-IP", ""))
+            if cf_ip:
+                return cf_ip
+            # X-Forwarded-For: берём ПОСЛЕДНИЙ адрес (его дописал ближайший прокси),
+            # потому что левые адреса клиент может подставить сам.
+            raw = self.headers.get("X-Forwarded-For", "")
+            for part in reversed(raw.split(",")):
+                ip = self._valid_ip(part)
+                if ip:
+                    return ip
+        try:
+            return str(self.client_address[0])
+        except Exception:  # noqa: BLE001
+            return "unknown"
+
+    def _allow_request(self, bucket: str) -> bool:
+        limiter = getattr(self.server, "rate_limiter", None)
+        if limiter is None:
+            return True
+        capacity, refill = RATE_LIMITS[bucket]
+        allowed, retry_after = limiter.allow(
+            f"{bucket}:{self._client_ip()}", capacity, refill,
+        )
+        if allowed:
+            return True
+        self._error_json(
+            429,
+            "Слишком много запросов — подожди немного и попробуй снова.",
+            "rate_limited",
+            {"Retry-After": str(max(1, int(math.ceil(retry_after))))},
+        )
+        return False
+
+    def _public_base(self) -> str:
+        """Базовый URL для Open Graph: https://host на хостинге, //host локально."""
+        host = (self.headers.get("Host") or "").strip()
+        if not host or len(host) > 255 or not HOST_RE.fullmatch(host):
+            addr = self.server.server_address  # type: ignore[attr-defined]
+            host_part = f"[{addr[0]}]" if ":" in str(addr[0]) else str(addr[0])
+            host = f"{host_part}:{addr[1]}"
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            bare_host = host.split(":", 1)[0].lower()
+            proto = "https" if bare_host.endswith(".onrender.com") else ""
+        return f"{proto}://{host}" if proto else f"//{host}"
+
+    def _send_index(self) -> None:
+        """index.html с подставленным хостом для абсолютных OG-ссылок."""
+        path = STATIC_DIR / "index.html"
+        try:
+            html = path.read_text(encoding="utf-8")
+        except OSError:
+            self._error_json(404, "Файл не найден.", "not_found")
+            return
+        html = html.replace("__PUBLIC_BASE__", self._public_base())
+        self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
     def _send_static(self, filename: str, content_type: str) -> None:
         path = STATIC_DIR / filename
@@ -195,24 +389,31 @@ class GameRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/info":
                 port = self.server.server_address[1]  # type: ignore[attr-defined]
                 store: GameStore = self.server.store  # type: ignore[attr-defined]
+                hosted = is_hosted()
                 self._send_json(200, {
                     "ok": True,
                     "app": APP_NAME,
                     "version": VERSION,
                     "port": port,
-                    "lan_urls": _lan_urls(port),
+                    "lan_urls": [] if hosted else _lan_urls(port),
                     "themes_total": store.themes_total,
                     "themes_left": store.themes_left(),
                     "modes": [{"id": m, "label": MODE_LABELS[m]} for m in MODES],
+                    "analytics": {"tiktok_pixel_id": tiktok_pixel_id()},
                 })
                 return
             if path == "/api/state":
+                if not self._allow_request("state"):
+                    return
                 query = parse_qs(parsed.query)
                 code = (query.get("code") or [""])[0]
                 player_id = (query.get("player") or [""])[0]
                 token = (query.get("token") or [""])[0]
                 state = self.server.store.get_state(code, player_id, token)  # type: ignore[attr-defined]
                 self._send_json(200, {"ok": True, "state": state})
+                return
+            if path in ("/", "/index.html"):
+                self._send_index()
                 return
             if path in STATIC_FILES:
                 filename, ctype = STATIC_FILES[path]
@@ -237,6 +438,9 @@ class GameRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if path not in ("/api/create", "/api/join") and path not in ACTION_ROUTES:
             self._error_json(404, "Метод API не найден.", "not_found")
+            return
+        bucket = "create" if path == "/api/create" else "join" if path == "/api/join" else "action"
+        if not self._allow_request(bucket):
             return
         try:
             data = self._read_json()
