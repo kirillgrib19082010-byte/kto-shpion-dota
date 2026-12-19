@@ -2,7 +2,7 @@
 # Подключение: Dashboard → New → Blueprint → выбрать этот репозиторий.
 services:
   - type: web
-    name: kto-shpion-dota
+    name: dotaparty
     runtime: python
     plan: free
     region: frankfurt
